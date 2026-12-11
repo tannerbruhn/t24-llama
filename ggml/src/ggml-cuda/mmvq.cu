@@ -5,6 +5,28 @@
 
 #include <cstdint>
 #include <type_traits>
+#include <cstdlib>
+
+// ---- experimental q8_1 src1 reuse across mat-vec calls within one graph pass (see patch_mmvq_q8cache.py) ----
+#define MMVQ_Q8_CACHE_BYTES ((size_t) 64 << 20)
+struct mmvq_q8_cache {
+    const ggml_tensor * t = nullptr; const void * data = nullptr; ggml_type type = GGML_TYPE_COUNT;
+    int64_t ne[4] = {0, 0, 0, 0}; size_t nb[4] = {0, 0, 0, 0}; int64_t ne10p = 0; uint64_t gen = 0;
+    char * buf = nullptr; size_t cap = 0;
+};
+static mmvq_q8_cache g_mmvq_q8_cache[GGML_CUDA_MAX_DEVICES];
+static uint64_t g_mmvq_q8_gen[GGML_CUDA_MAX_DEVICES] = {};
+void ggml_cuda_mmvq_q8_cache_new_pass(int device) { g_mmvq_q8_gen[device]++; }
+static bool mmvq_stream_capturing(cudaStream_t stream) {
+#if defined(GGML_USE_HIP)
+    hipStreamCaptureStatus st = hipStreamCaptureStatusNone;
+    return hipStreamIsCapturing(stream, &st) == hipSuccess && st != hipStreamCaptureStatusNone;
+#else
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    return cudaStreamIsCapturing(stream, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone;
+#endif
+}
+
 
 // only enabled on DGX Spark, where it is a gain on every type below. On the higher-bandwidth parts the kernel
 // has little exposed latency left to hide and the extra requests cost more than they save.
@@ -1680,12 +1702,39 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
+    const size_t  q8_bytes    = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
+    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
+    char * q8_ptr = nullptr;
     {
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        static const bool cache_on = [] {
+            const char * e = getenv("GGML_CUDA_MMVQ_Q8_CACHE");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        const int dev = ggml_cuda_get_device();
+        mmvq_q8_cache & c = g_mmvq_q8_cache[dev];
+        if (cache_on && c.buf == nullptr && !mmvq_stream_capturing(stream)) {
+            CUDA_CHECK(cudaMalloc((void **) &c.buf, MMVQ_Q8_CACHE_BYTES));   // once, never moved or freed
+            c.cap = MMVQ_Q8_CACHE_BYTES;
+        }
+        if (cache_on && c.buf != nullptr && q8_bytes <= c.cap) {
+            const bool hit = c.t == src1 && c.data == src1->data && c.gen == g_mmvq_q8_gen[dev] &&
+                c.ne10p == ne10_padded && c.type == src1->type &&
+                c.ne[0] == src1->ne[0] && c.ne[1] == src1->ne[1] && c.ne[2] == src1->ne[2] && c.ne[3] == src1->ne[3] &&
+                c.nb[1] == src1->nb[1] && c.nb[2] == src1->nb[2] && c.nb[3] == src1->nb[3];
+            q8_ptr = c.buf;
+            if (!hit) {
+                quantize_row_q8_1_cuda(src1->data, src1->type, q8_ptr, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+                c.t = src1; c.data = src1->data; c.gen = g_mmvq_q8_gen[dev]; c.ne10p = ne10_padded; c.type = src1->type;
+                for (int i = 0; i < 4; ++i) { c.ne[i] = src1->ne[i]; c.nb[i] = src1->nb[i]; }
+            }
+        } else {
+            src1_q8_1.alloc(q8_bytes);
+            q8_ptr = src1_q8_1.get();
+            quantize_row_q8_1_cuda(src1->data, src1->type, q8_ptr, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        }
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
@@ -1711,7 +1760,7 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
     mul_mat_vec_q_switch_type(
-        src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,
+        src0->data, src0->type, q8_ptr, ids_d, fusion_local, dst_d, ne00,
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
