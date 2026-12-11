@@ -1,3 +1,4 @@
+#include "q8_repack/repack.cuh"
 #include "fusion.cuh"
 #include "graph.cuh"
 #include "binbcast.cuh"
@@ -24,6 +25,9 @@
 
 // the weight scale forms that the fused gate/up/GLU kernels apply: per-tensor or per-expert, NVFP4 (mmvq/mmq) or F8 (mmvf)
 static bool ggml_cuda_mm_weight_scale_fusable(const ggml_tensor * mm) {
+    if (ggml_cuda_repack_mul_mat_should_fire(mm->src[0])) {
+        return false;   // repacked weights take the repack dispatch, never a canonical fused kernel
+    }
     const ggml_tensor * s = ggml_get_src_scale(mm, 0);
     return s && s->type == GGML_TYPE_F32 && ggml_is_contiguous(s) &&
         ggml_nelements(s) == (mm->op == GGML_OP_MUL_MAT_ID ? mm->src[0]->ne[2] : 1) &&
@@ -35,6 +39,9 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
                                           const ggml_tensor * glu,
                                           const ggml_tensor * ffn_up_bias = nullptr,
                                           const ggml_tensor * ffn_gate_bias = nullptr) {
+    if (ggml_cuda_repack_mul_mat_should_fire(ffn_up->src[0]) || ggml_cuda_repack_mul_mat_should_fire(ffn_gate->src[0])) {
+        return false;
+    }
     const bool has_bias = ffn_up_bias != nullptr || ffn_gate_bias != nullptr;
 
     if (has_bias && (!ffn_up_bias || !ffn_gate_bias)) {
@@ -112,6 +119,9 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
 }
 
 static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, const ggml_tensor * gate = nullptr) {
+    if (ggml_cuda_repack_mul_mat_should_fire(tensor->src[0])) {
+        return false;   // repacked weights take the repack dispatch, never a canonical fused kernel
+    }
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
@@ -149,6 +159,9 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
 }
 
 bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
+    if (ggml_cuda_repack_mul_mat_should_fire(tensor->src[0])) {
+        return false;   // repacked weights take the repack dispatch, never a canonical fused kernel
+    }
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
@@ -192,6 +205,13 @@ static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_
     const int outputs[] = { routed_idx + 2, shared_idx + 2 };
     if (!ggml_can_fuse_subgraph_ext(graph, nodes, 6, ops, outputs, 2)) {
         return false;
+    }
+
+    for (const int n : nodes) {
+        const ggml_tensor * t = graph->nodes[n];
+        if ((t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID) && ggml_cuda_repack_mul_mat_should_fire(t->src[0])) {
+            return false;
+        }
     }
 
     const ggml_tensor * routed = graph->nodes[routed_idx + 2];
@@ -269,6 +289,9 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
 }
 
 static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
+    if (ggml_cuda_repack_mul_mat_should_fire(up->src[0]) || ggml_cuda_repack_mul_mat_should_fire(gate->src[0])) {
+        return false;
+    }
     // A hinted matmul can be fused, but its unfused path may be faster (e.g. FWHT for GGML_HINT_SRC0_IS_HADAMARD).
     if (ggml_get_op_params_i32(up, 1) != GGML_HINT_NONE || ggml_get_op_params_i32(gate, 1) != GGML_HINT_NONE) {
         return false;

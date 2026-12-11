@@ -1403,6 +1403,10 @@ struct ggml_cuda_pool {
     virtual ~ggml_cuda_pool() = default;
 
     virtual void * alloc(size_t size, size_t * actual_size) = 0;
+    // Pools without recovery keep the regular fail-fast behavior.
+    virtual void * try_alloc(size_t size, size_t * actual_size) {
+        return alloc(size, actual_size);
+    }
     virtual void free(void * ptr, size_t size) = 0;
 };
 
@@ -1438,6 +1442,21 @@ struct ggml_cuda_pool_alloc {
     T * alloc(ggml_cuda_pool & pool, size_t size) {
         this->pool = &pool;
         return alloc(size);
+    }
+
+    T * try_alloc(size_t size) {
+        GGML_ASSERT(pool != nullptr);
+        GGML_ASSERT(ptr == nullptr);
+        ptr = (T *) pool->try_alloc(size * sizeof(T), &this->actual_size);
+        return ptr;
+    }
+
+    void reset() {
+        if (ptr != nullptr) {
+            pool->free(ptr, actual_size);
+            ptr = nullptr;
+            actual_size = 0;
+        }
     }
 
     T * get() {
@@ -1476,6 +1495,9 @@ struct ggml_backend_cuda_context {
     cudaEvent_t copy_event = nullptr;
 
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
+    // q8_repack: maximum output columns known to fit its quantized-activation workspace
+    int64_t repack_workspace_cols_cap = 0;
+    bool repack_workspace_cols_cap_logged = false;
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     void * cublas_workspaces[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     size_t cublas_workspace_sizes[GGML_CUDA_MAX_DEVICES] = {};
@@ -1507,6 +1529,28 @@ struct ggml_backend_cuda_context {
     explicit ggml_backend_cuda_context(int device);
 
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
+
+    // Quantized copies of activations produced during this graph evaluation (q8_repack path),
+    // so repeated matmuls off one activation quantize it once.
+    struct q8_1_cache_entry {
+        const ggml_tensor * src1 = nullptr;
+        const void *        data = nullptr;
+        int64_t             ne[4]      = { 0, 0, 0, 0 };
+        int64_t             stride[3]  = { 0, 0, 0 };
+        int64_t             ne_padded  = 0;
+        size_t              nbytes     = 0;
+        int                 variant    = -1;
+        char *              buf        = nullptr;
+        std::unique_ptr<ggml_cuda_pool_alloc<char>> alloc;
+    };
+    std::vector<q8_1_cache_entry> q8_1_cache;
+    size_t q8_1_cache_hits   = 0;
+    size_t q8_1_cache_misses = 0;
+    size_t q8_1_cache_peak   = 0;
+    bool q8_1_cache_pressure_logged = false;
+    void q8_1_cache_reset() {
+        q8_1_cache.clear();
+    }
     std::unique_ptr<ggml_cuda_internal_async> internal_async;
 
     ~ggml_backend_cuda_context();
@@ -1658,3 +1702,10 @@ static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_ke
     kernel<<<launch_params.block_nums, launch_params.block_dims, launch_params.shmem, launch_params.stream>>>(std::forward<Args>(args)... );
     CUDA_CHECK(cudaGetLastError());
 }
+
+// Defined in ggml-cuda.cu (ported from llama-of-vega). Hands back the quantized copy of src1 made earlier
+// in this graph evaluation, or nullptr so the caller allocates and quantizes itself.
+char * ggml_cuda_q8_1_cache_acquire(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int variant,
+        int64_t ne_padded, int64_t s11, int64_t s12, int64_t s13,
+        size_t nbytes, bool & hit, bool * pressure = nullptr);

@@ -35,6 +35,7 @@
 #include "ggml-cuda/internal-ops.cuh"
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mmq.cuh"
+#include "ggml-cuda/q8_repack/repack.cuh"
 #include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
@@ -1295,6 +1296,10 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
 
     void * dev_ptr;
     cudaError_t err = ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
+    if (err == cudaErrorMemoryAllocation && ggml_cuda_repack_try_release_scratch(buft_ctx->device)) {
+        (void)cudaGetLastError();
+        err = ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
+    }
     if (err != cudaSuccess) {
         // clear the error
         (void)cudaGetLastError();
@@ -2220,6 +2225,98 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
 
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue or cuBLASLt fp8 fold),
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
+#define GGML_CUDA_Q8_1_CACHE_MAX_ENTRIES 4
+
+char * ggml_cuda_q8_1_cache_acquire(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const int variant,
+        const int64_t ne_padded, const int64_t s11, const int64_t s12, const int64_t s13,
+        const size_t nbytes, bool & hit, bool * pressure) {
+    hit = false;
+    if (pressure) {
+        *pressure = false;
+    }
+
+    if (!src1) {
+        return nullptr;
+    }
+
+    static const bool q8_cache_view = []() {
+        const char * env = getenv("GGML_CUDA_Q8_CACHE_VIEW");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    const ggml_tensor * cache_key = src1;
+    if (q8_cache_view) {
+        // Walk pure metadata views/reshapes so reshaped consumers share the cached quantization.
+        while (cache_key->view_src != nullptr &&
+                (cache_key->op == GGML_OP_VIEW || cache_key->op == GGML_OP_RESHAPE)) {
+            cache_key = cache_key->view_src;
+        }
+    }
+
+    for (const ggml_backend_cuda_context::q8_1_cache_entry & e : ctx.q8_1_cache) {
+        if (e.src1 == cache_key && e.data == src1->data && e.variant == variant &&
+            e.ne_padded == ne_padded && e.nbytes == nbytes &&
+            e.stride[0] == s11 && e.stride[1] == s12 && e.stride[2] == s13 &&
+            e.ne[0] == src1->ne[0] && e.ne[1] == src1->ne[1] &&
+            e.ne[2] == src1->ne[2] && e.ne[3] == src1->ne[3]) {
+            hit = true;
+            ctx.q8_1_cache_hits++;
+            return e.buf;
+        }
+    }
+
+    ctx.q8_1_cache_misses++;
+
+    // Drop the oldest entries first, which are the ones furthest from any node
+    // still to be executed and so the least likely to be asked for again.
+    while (ctx.q8_1_cache.size() >= GGML_CUDA_Q8_1_CACHE_MAX_ENTRIES) {
+        ctx.q8_1_cache.erase(ctx.q8_1_cache.begin());
+    }
+
+    ggml_backend_cuda_context::q8_1_cache_entry e;
+    e.alloc = std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.pool());
+    e.buf   = e.alloc->try_alloc(nbytes);
+
+    // A second cached activation is optional. Under memory pressure, release the
+    // least-recent entry and retry instead of turning this optimization into a
+    // fail-fast allocation. Reusing the released pool buffer remains ordered on
+    // the same stream, as described above.
+    while (!e.buf && !ctx.q8_1_cache.empty()) {
+        ctx.q8_1_cache.erase(ctx.q8_1_cache.begin());
+        if (!ctx.q8_1_cache_pressure_logged) {
+            GGML_LOG_WARN(GGML_CUDA_NAME " q8_1 cache[%d]: allocation did not fit; "
+                    "evicting a cached activation and retrying\n", ctx.device);
+            ctx.q8_1_cache_pressure_logged = true;
+        }
+        e.buf = e.alloc->try_alloc(nbytes);
+    }
+
+    if (!e.buf) {
+        if (pressure) {
+            *pressure = true;
+        }
+        return nullptr;
+    }
+    e.src1      = cache_key;
+    e.data      = src1->data;
+    e.ne[0]     = src1->ne[0];
+    e.ne[1]     = src1->ne[1];
+    e.ne[2]     = src1->ne[2];
+    e.ne[3]     = src1->ne[3];
+    e.stride[0] = s11;
+    e.stride[1] = s12;
+    e.stride[2] = s13;
+    e.ne_padded = ne_padded;
+    e.nbytes    = nbytes;
+    e.variant   = variant;
+
+    char * buf = e.buf;
+    ctx.q8_1_cache.push_back(std::move(e));
+    ctx.q8_1_cache_peak = std::max(ctx.q8_1_cache_peak, ctx.q8_1_cache.size());
+
+    return buf;
+}
+
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -2244,6 +2341,11 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     // MMVQ, MMQ and MMVF (BF16 and FP8 weights) also read a BF16 src1, MMF only an F32 src1
     if (bad_padding_clear || (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || dst->type != GGML_TYPE_F32) {
         ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+        return false;
+    }
+
+    if (ggml_cuda_repack_mul_mat_should_fire(src0)) {
+        ggml_cuda_mul_mat_repacked(ctx, src0, src1, dst);
         return false;
     }
 
@@ -2347,6 +2449,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
 
     GGML_TENSOR_BINARY_OP_LOCALS
+
 
     const int cc        = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
@@ -3002,6 +3105,11 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
+    if (ggml_backend_buft_is_cuda_repack(buf->buft)) {
+        ggml_cuda_repack_set_tensor_async(cuda_ctx->device, cuda_ctx->stream(), tensor, data, offset, size);
+        return;
+    }
+
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
@@ -3560,6 +3668,8 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
 
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_repack_async_release(cuda_ctx->device);
+    cuda_ctx->q8_1_cache_reset();
 
     ggml_cuda_set_device(cuda_ctx->device);
     ggml_cuda_mmvq_q8_cache_new_pass(cuda_ctx->device);
@@ -4201,6 +4311,23 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         }
     }
 
+    for (int i = 0; i < GGML_MAX_SRC; i++) {
+        if (op->src[i] && op->src[i]->buffer && ggml_backend_buft_is_cuda_repack(op->src[i]->buffer->buft)) {
+            if (i != 0 || op->op != GGML_OP_MUL_MAT) {   // MoE repack not ported yet
+                return false;   // repacked weights are not in the canonical layout
+            }
+            if (op->op == GGML_OP_MUL_MAT && op->src[0]->type == GGML_TYPE_NVFP4) {
+                return false;
+            }
+            if (!ggml_cuda_repack_mul_mat_should_fire(op->src[0])) {
+                return false;
+            }
+            if (op->src[1] == nullptr || op->src[1]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
+                return false;
+            }
+        }
+    }
+
     switch (op->op) {
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(op)) {
@@ -4729,7 +4856,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
 static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
     const bool integrated = ggml_cuda_info().devices[dev_ctx->device].integrated;
-    return (ggml_backend_buft_is_cuda(buft) && buft->device == dev) || (integrated && ggml_backend_buft_is_cuda_host(buft));
+    return (ggml_backend_buft_is_cuda(buft) && buft->device == dev)
+        || (integrated && ggml_backend_buft_is_cuda_host(buft))
+        || (ggml_backend_buft_is_cuda_repack(buft) && buft->device == dev);
 }
 
 static int64_t get_op_batch_size(const ggml_tensor * op) {
@@ -4914,6 +5043,24 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
+    }
+    if (strcmp(name, "ggml_backend_dev_get_extra_bufts") == 0) {
+        static ggml_backend_dev_get_extra_bufts_t fct = [](ggml_backend_dev_t dev) -> ggml_backend_buffer_type_t * {
+            ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
+            static std::mutex mutex;
+            static std::unordered_map<int, std::vector<ggml_backend_buffer_type_t>> cache;
+            std::lock_guard<std::mutex> lock(mutex);
+            auto & v = cache[dev_ctx->device];
+            if (v.empty()) {
+                ggml_backend_buffer_type_t buft = ggml_backend_cuda_repack_buffer_type(dev_ctx->device);
+                if (buft) {
+                    v.push_back(buft);
+                }
+                v.push_back(nullptr);
+            }
+            return v.data();
+        };
+        return (void *)fct;
     }
     return nullptr;
 }
