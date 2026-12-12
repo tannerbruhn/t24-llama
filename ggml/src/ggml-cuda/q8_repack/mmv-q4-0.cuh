@@ -6,6 +6,8 @@
 
 bool ggml_cuda_rp_q4_0_mmv_enabled();
 bool ggml_cuda_rp_q4_0_multi_enabled();
+// most activation columns the dense mat-vec takes (GGML_CUDA_RP_MMV_COLS, 1..4, default 4)
+int ggml_cuda_rp_mmv_max_cols();
 bool ggml_cuda_rp_q4_0_mmv_supported(const ggml_tensor * mm);
 void ggml_cuda_rp_q4_0_mmv(ggml_backend_cuda_context & ctx, const ggml_tensor * mm);
 // n (<= RP_Q4_MAX_MATS) supported MUL_MATs that share src1, ne00 and weight type, in one launch
@@ -17,3 +19,5 @@ void ggml_cuda_rp_q4_0_mmv_id(ggml_backend_cuda_context & ctx, const ggml_tensor
 bool ggml_cuda_rp_glu_enabled();
 void ggml_cuda_rp_mmv_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
         ggml_tensor * glu, int act);
+// claim the activation cache for t (planes written by the caller); nullptr if unavailable
+char * ggml_cuda_rp_xcache_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * t, int64_t ne00);
