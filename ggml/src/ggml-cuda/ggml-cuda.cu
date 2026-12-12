@@ -2450,6 +2450,11 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
+    if (ggml_cuda_repack_mul_mat_should_fire(src0)) {
+        ggml_cuda_mul_mat_id_repacked(ctx, src0, src1, ids, dst);
+        return false;
+    }
+
 
     const int cc        = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
@@ -4313,7 +4318,14 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
 
     for (int i = 0; i < GGML_MAX_SRC; i++) {
         if (op->src[i] && op->src[i]->buffer && ggml_backend_buft_is_cuda_repack(op->src[i]->buffer->buft)) {
-            if (i != 0 || op->op != GGML_OP_MUL_MAT) {   // MoE repack not ported yet
+            // only tensors actually in the repacked layout are restricted; others in a repack buffer (e.g. f32
+            // routers, per-expert scales) are stored canonically and any op may read them
+            const ggml_tensor * base = op->src[i]->view_src ? op->src[i]->view_src : op->src[i];
+            if (!ggml_cuda_repack_tensor_supported(base)) {
+                continue;
+            }
+            static const bool repack_moe = [] { const char * e = getenv("GGML_CUDA_REPACK_MOE"); return !e || atoi(e) != 0; }();
+            if (i != 0 || (op->op != GGML_OP_MUL_MAT && op->op != GGML_OP_MUL_MAT_ID) || (op->op == GGML_OP_MUL_MAT_ID && !repack_moe)) {
                 return false;   // repacked weights are not in the canonical layout
             }
             if (op->op == GGML_OP_MUL_MAT && op->src[0]->type == GGML_TYPE_NVFP4) {

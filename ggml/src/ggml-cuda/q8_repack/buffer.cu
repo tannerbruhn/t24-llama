@@ -499,6 +499,11 @@ static std::mutex s_async_mutex;
 
 void ggml_cuda_repack_set_tensor_async(int device, cudaStream_t stream,
         ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    if (!ggml_cuda_repack_tensor_supported(tensor)) {
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, stream));
+        return;
+    }
     std::lock_guard<std::mutex> lock(s_async_mutex);
     repack_async_state & st = s_async[device];
     const size_t total = ggml_nbytes(tensor);
@@ -752,6 +757,21 @@ static void ggml_backend_cuda_repack_buffer_free_buffer(ggml_backend_buffer_t bu
     }
 }
 
+// Reading a repacked weight back would hand canonical-layout consumers the two-plane layout, and
+// ggml_backend_tensor_get has no null guard: fail loudly with the tensor name instead of jumping to address 0.
+// Canonically stored tensors in the buffer (types that are not repacked) read back through the CUDA get_tensor.
+static void (*s_cuda_get_tensor)(ggml_backend_buffer_t, const ggml_tensor *, void *, size_t, size_t) = nullptr;
+
+static void ggml_backend_cuda_repack_buffer_get_tensor_abort(ggml_backend_buffer_t buffer, const ggml_tensor * tensor,
+        void * data, size_t offset, size_t size) {
+    const ggml_tensor * base = tensor->view_src ? tensor->view_src : tensor;
+    if (!ggml_cuda_repack_tensor_supported(base) && s_cuda_get_tensor != nullptr) {
+        s_cuda_get_tensor(buffer, tensor, data, offset, size);
+        return;
+    }
+    GGML_ABORT("q8_repack: read-back of repacked weight %s (%s) is not supported", tensor->name, ggml_type_name(tensor->type));
+}
+
 static ggml_backend_buffer_t ggml_backend_cuda_repack_buffer_type_alloc_buffer(
         ggml_backend_buffer_type_t buft, size_t size) {
     ggml_backend_cuda_repack_buffer_type_context * ctx =
@@ -770,7 +790,8 @@ static ggml_backend_buffer_t ggml_backend_cuda_repack_buffer_type_alloc_buffer(
     // Weights are write-once; the inherited CUDA get_tensor would misread the
     // two-plane layout as canonical, so it must be explicitly nulled
     // (ggml_backend_tensor_get has no null guard).
-    buffer->iface.get_tensor  = nullptr;
+    s_cuda_get_tensor         = buffer->iface.get_tensor;
+    buffer->iface.get_tensor  = ggml_backend_cuda_repack_buffer_get_tensor_abort;
     buffer->iface.cpy_tensor  = nullptr;
     buffer->iface.set_tensor_2d = nullptr;
     buffer->iface.get_tensor_2d = nullptr;
