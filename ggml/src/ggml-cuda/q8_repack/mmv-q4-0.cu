@@ -506,8 +506,12 @@ static void rp_pick_shape(const int64_t ne00, const bool moe, int & lpr, int & u
     static const int lpr_dense = rp_q4_env("GGML_CUDA_RP_LPR_DENSE", 0);
     static const int lpr_moe   = rp_q4_env("GGML_CUDA_RP_LPR_MOE", 0);
     const int forced = moe ? lpr_moe : lpr_dense;
-    lpr = forced == 64 || forced == 32 || forced == 16 || forced == 8 ? forced : n_ch >= 128 ? 64 : 32;
-    u   = WT == GGML_TYPE_Q8_0 ? u_q8 : u_q4;
+    // Q4_K (canonical, a header load per chunk): one chunk-column in flight and 32 lanes per dense row measured best,
+    // Qwen3-8B Q4_K_M tg128: 84.4 (64 lanes, U=2), 88.0 (64, U=1), 88.2-88.8 (32, U=1), 86.7 (16, U=1)
+    static const int u_q4k = rp_q4_env("GGML_CUDA_RP_Q4K_UNROLL", 1);
+    const int auto_lpr = WT == GGML_TYPE_Q4_K && !moe ? 32 : n_ch >= 128 ? 64 : 32;
+    lpr = forced == 64 || forced == 32 || forced == 16 || forced == 8 ? forced : auto_lpr;
+    u   = WT == GGML_TYPE_Q8_0 ? u_q8 : WT == GGML_TYPE_Q4_K ? u_q4k : u_q4;
     // a second (or fourth) chunk-column that no lane of the group ever reaches only costs registers
     while (u > 1 && (int64_t) lpr * (u / 2) >= n_ch) {
         u /= 2;
@@ -558,6 +562,8 @@ void ggml_cuda_rp_q4_0_mmv_multi(ggml_backend_cuda_context & ctx, const ggml_ten
     int lpr, u;
     if (wt == GGML_TYPE_Q8_0) {
         rp_pick_shape<GGML_TYPE_Q8_0>(ne00, false, lpr, u);
+    } else if (wt == GGML_TYPE_Q4_K) {
+        rp_pick_shape<GGML_TYPE_Q4_K>(ne00, false, lpr, u);
     } else {
         rp_pick_shape<GGML_TYPE_Q4_0>(ne00, false, lpr, u);
     }
@@ -608,6 +614,8 @@ void ggml_cuda_rp_q4_0_mmv_id(ggml_backend_cuda_context & ctx, const ggml_tensor
     int lpr, u;
     if (wt == GGML_TYPE_Q8_0) {
         rp_pick_shape<GGML_TYPE_Q8_0>(ne00, true, lpr, u);
+    } else if (wt == GGML_TYPE_Q4_K) {
+        rp_pick_shape<GGML_TYPE_Q4_K>(ne00, true, lpr, u);
     } else {
         rp_pick_shape<GGML_TYPE_Q4_0>(ne00, true, lpr, u);
     }
@@ -657,6 +665,8 @@ void ggml_cuda_rp_mmv_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * g
     int lpr, u;
     if (wt == GGML_TYPE_Q8_0) {
         rp_pick_shape<GGML_TYPE_Q8_0>(ne00, false, lpr, u);
+    } else if (wt == GGML_TYPE_Q4_K) {
+        rp_pick_shape<GGML_TYPE_Q4_K>(ne00, false, lpr, u);
     } else {
         rp_pick_shape<GGML_TYPE_Q4_0>(ne00, false, lpr, u);
     }
