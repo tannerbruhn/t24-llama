@@ -5,8 +5,9 @@
 // Q8_0 block. Consecutive lanes of a lane group read consecutive chunks of one row, so every weight byte comes in
 // through a full-width aligned load - what the canonical 18/34-byte GGUF blocks cannot do.
 //
-// The activation is quantized to an aligned plane too: int8 [ne00] + half2 {d, sum} [ne00/32]. Q4_0's block dot is
-// d_w * (d_x * sum(n * q) - 8 * sum_x), so the nibbles go to sdot4 unsigned (0..15) with no -8 pass.
+// The activation is quantized to an aligned plane too: int8 [ne00] + {half d, int16 sum(q)} [ne00/32]. Q4_0's block
+// dot is d_w * d_x * (sum(n * q) - 8 * sum(q)), exact in integers, so the nibbles go to sdot4 unsigned (0..15)
+// with no -8 pass.
 //
 // LPR lanes work on one row (8..64), so a wave covers (64/LPR) x R rows; short rows (MoE down: 22 blocks) use small
 // lane groups instead of idling most of the wave. U chunk-columns of loads are in flight per lane before any math.
@@ -30,18 +31,25 @@ static __global__ void rp_q4_0_quantize_x(const float * __restrict__ x, int8_t *
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const float v = i < ne ? x[i] : 0.0f;
     float amax = fabsf(v);
-    float sum  = v;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
         amax = fmaxf(amax, __shfl_xor(amax, o, 32));
-        sum += __shfl_xor(sum, o, 32);
     }
     const float d  = amax / 127.0f;
     const int   qv = amax == 0.0f ? 0 : (int) roundf(v / d);
+    int sq = qv;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        sq += __shfl_xor(sq, o, 32);
+    }
     if (i < ne) {
         q[i] = (int8_t) qv;
         if ((threadIdx.x & 31) == 0) {
-            ds[i >> 5] = make_half2(__float2half(d), __float2half(sum));
+            // {d (half), integer sum of the 32 q (int16, |sum| <= 4064)}: see the Q4_0 dot in rp_mmv
+            half2 o;
+            *reinterpret_cast<__half *>(&o) = __float2half(d);
+            *(reinterpret_cast<int16_t *>(&o) + 1) = (int16_t) sq;
+            ds[i >> 5] = o;
         }
     }
 }
@@ -181,7 +189,9 @@ static __global__ void __launch_bounds__(256) rp_mmv(
             }
 #pragma unroll
             for (int j = 0; j < NC; ++j) {
-            const float2 ds = __half22float2(xdsm[(size_t) j * (ne00 / 32) + (c >> SH)]);
+            const half2  dsh = xdsm[(size_t) j * (ne00 / 32) + (c >> SH)];
+            const float2 ds  = make_float2(__low2float(dsh), 0.0f);
+            const int    sq  = (int) *(reinterpret_cast<const int16_t *>(&dsh) + 1);
             const uint4 * x4j = x4 + (size_t) j * (ne00 / 16);
             if constexpr (WT == GGML_TYPE_Q8_0) {
                 const uint4 x = x4j[c];
@@ -215,8 +225,11 @@ static __global__ void __launch_bounds__(256) rp_mmv(
                         s = ggml_cuda_dp4a((int) ((qq.y >> 4) & mk), (int) x1.y, s);
                         s = ggml_cuda_dp4a((int) ((qq.z >> 4) & mk), (int) x1.z, s);
                         s = ggml_cuda_dp4a((int) ((qq.w >> 4) & mk), (int) x1.w, s);
+                        // sum(n * q) - 8 * sum(q) = sum((n - 8) * q), exact in integers: the block's integer sum of q
+                        // sits in the high half of the {d, sum} slot (a float sum in half precision nearly cancels
+                        // against d * sum(n * q) and cost KLD 0.0040 vs 0.00075 on Qwen3-8B Q4_0)
                         const float dw = __half2float(*reinterpret_cast<const __half *>(&d[mm][u][r]));
-                        acc[j][mm][r] += dw * (ds.x * (float) s - 8.0f * ds.y);
+                        acc[j][mm][r] += dw * ds.x * (float) (s - 8 * sq);
                     }
                 }
             }
