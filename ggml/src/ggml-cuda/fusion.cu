@@ -2669,11 +2669,51 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
     return idxs[3] - i;
 }
 
+// gfx906 repack: gate and up mat-vecs (one token, repacked Q4_0/Q8_0, shared src1) followed by their SwiGLU/GeGLU,
+// as one launch that writes the GLU output. Either matmul order; the GLU names which one is the gate.
+static int ggml_cuda_try_fuse_rp_glu(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (!ggml_cuda_rp_glu_enabled() || i + 2 >= cgraph->n_nodes || !cuda_ctx->stream_context().concurrent_events.empty()) {
+        return 0;
+    }
+    const ggml_tensor * a   = cgraph->nodes[i];
+    const ggml_tensor * b   = cgraph->nodes[i + 1];
+    ggml_tensor *       glu = cgraph->nodes[i + 2];
+    if (a->op != GGML_OP_MUL_MAT || b->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU) {
+        return 0;
+    }
+    if (!ggml_cuda_rp_q4_0_mmv_supported(a) || !ggml_cuda_rp_q4_0_mmv_supported(b) || a->src[1] != b->src[1] ||
+            ggml_get_src_scale(a, 0) != nullptr || ggml_get_src_scale(b, 0) != nullptr ||
+            a->src[0]->type != b->src[0]->type || !ggml_are_same_shape(a->src[0], b->src[0])) {
+        return 0;
+    }
+    const ggml_glu_op op = ggml_get_glu_op(glu);
+    const int act = op == GGML_GLU_OP_SWIGLU ? 1 : op == GGML_GLU_OP_GEGLU ? 2 : 0;
+    if (act == 0 || ggml_get_op_params_i32(glu, 1) != 0 || glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) ||
+            ggml_nelements(glu) != a->src[0]->ne[1]) {
+        return 0;
+    }
+    const ggml_tensor * gate = glu->src[0];
+    const ggml_tensor * up   = glu->src[1];
+    if (!((gate == a && up == b) || (gate == b && up == a))) {
+        return 0;
+    }
+    if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, { i + 2 })) {
+        return 0;
+    }
+    // src1 is quantized before the kernel writes, so the GLU output may overlap it
+    const int out_nodes[] = { i + 2 };
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out_nodes, 1, a->src[1])) {
+        return 0;
+    }
+    ggml_cuda_rp_mmv_glu(*cuda_ctx, gate, up, glu, act);
+    return 2;
+}
+
 // gfx906 repack: up to RP_Q4_MAX_MATS consecutive single-token Q4_0 mat-vecs reading one src1 (q/k/v, gate/up)
 // run as a single launch. View/no-op nodes between them are allowed; anything else ends the group.
 static int ggml_cuda_try_fuse_rp_q4_multi(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     const ggml_tensor * n0 = cgraph->nodes[i];
-    if (!ggml_cuda_rp_q4_0_multi_enabled() || !ggml_cuda_rp_q4_0_mmv_supported(n0) ||
+    if (!ggml_cuda_rp_q4_0_multi_enabled() || !ggml_cuda_rp_q4_0_mmv_supported(n0) || ggml_get_src_scale(n0, 0) != nullptr ||
             !cuda_ctx->stream_context().concurrent_events.empty()) {
         return 0;
     }
@@ -2685,7 +2725,7 @@ static int ggml_cuda_try_fuse_rp_q4_multi(ggml_backend_cuda_context * cuda_ctx, 
         if (ggml_cuda_is_view_or_noop(t)) {
             continue;
         }
-        if ((t->flags & GGML_TENSOR_FLAG_COMPUTE) && t->src[1] == n0->src[1] &&
+        if ((t->flags & GGML_TENSOR_FLAG_COMPUTE) && t->src[1] == n0->src[1] && ggml_get_src_scale(t, 0) == nullptr &&
                 ggml_cuda_rp_q4_0_mmv_supported(t) && t->src[0]->ne[0] == n0->src[0]->ne[0] && t->src[0]->type == n0->src[0]->type) {
             mms[n++] = t;
             last = j;
@@ -2709,6 +2749,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     ggml_tensor * node = cgraph->nodes[i];
 
     if (node->op == GGML_OP_MUL_MAT) {
+        if (int n = ggml_cuda_try_fuse_rp_glu(cuda_ctx, cgraph, i)) {
+            return n;
+        }
         if (int n = ggml_cuda_try_fuse_rp_q4_multi(cuda_ctx, cgraph, i)) {
             return n;
         }
