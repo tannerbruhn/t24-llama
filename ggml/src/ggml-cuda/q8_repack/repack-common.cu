@@ -29,8 +29,8 @@ static bool repack_nvfp4_enabled() {
 }
 
 // gfx906 branch: which weight types take the repacked layout. GGML_CUDA_REPACK=0 disables it entirely;
-// GGML_CUDA_REPACK_TYPES is a comma list of ggml type names (default "q8_0": the only type measured to win
-// on both prefill and decode on MI50 so far).
+// GGML_CUDA_REPACK_TYPES is a comma list of ggml type names (default "q8_0,q4_0,q6_K": measured to win
+// on prefill and decode on MI50; q4_K trades prefill -13% for decode +14%, so it is opt-in).
 static bool repack_type_enabled(ggml_type type) {
     static const std::string types = []() {
         const char * off = getenv("GGML_CUDA_REPACK");
@@ -38,7 +38,7 @@ static bool repack_type_enabled(ggml_type type) {
             return std::string();
         }
         const char * env = getenv("GGML_CUDA_REPACK_TYPES");
-        return "," + std::string(env ? env : "q8_0,q4_0") + ",";
+        return "," + std::string(env ? env : "q8_0,q4_0,q6_K") + ",";
     }();
     return !types.empty() && types.find("," + std::string(ggml_type_name(type)) + ",") != std::string::npos;
 }
