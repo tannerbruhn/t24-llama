@@ -17,6 +17,7 @@ struct mmvq_q8_cache {
 static mmvq_q8_cache g_mmvq_q8_cache[GGML_CUDA_MAX_DEVICES];
 static uint64_t g_mmvq_q8_gen[GGML_CUDA_MAX_DEVICES] = {};
 void ggml_cuda_mmvq_q8_cache_new_pass(int device) { g_mmvq_q8_gen[device]++; }
+uint64_t ggml_cuda_mmvq_q8_cache_gen(int device) { return g_mmvq_q8_gen[device]; }
 static bool mmvq_stream_capturing(cudaStream_t stream) {
 #if defined(GGML_USE_HIP)
     hipStreamCaptureStatus st = hipStreamCaptureStatusNone;

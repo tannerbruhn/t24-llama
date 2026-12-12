@@ -1,4 +1,5 @@
 #include "q8_repack/repack.cuh"
+#include "q8_repack/mmv-q4-0.cuh"
 #include "fusion.cuh"
 #include "graph.cuh"
 #include "binbcast.cuh"
@@ -2668,6 +2669,37 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
     return idxs[3] - i;
 }
 
+// gfx906 repack: up to RP_Q4_MAX_MATS consecutive single-token Q4_0 mat-vecs reading one src1 (q/k/v, gate/up)
+// run as a single launch. View/no-op nodes between them are allowed; anything else ends the group.
+static int ggml_cuda_try_fuse_rp_q4_multi(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    const ggml_tensor * n0 = cgraph->nodes[i];
+    if (!ggml_cuda_rp_q4_0_multi_enabled() || !ggml_cuda_rp_q4_0_mmv_supported(n0) ||
+            !cuda_ctx->stream_context().concurrent_events.empty()) {
+        return 0;
+    }
+    const ggml_tensor * mms[RP_Q4_MAX_MATS] = { n0 };
+    int n = 1;
+    int last = i;
+    for (int j = i + 1; j < cgraph->n_nodes && n < RP_Q4_MAX_MATS; ++j) {
+        const ggml_tensor * t = cgraph->nodes[j];
+        if (ggml_cuda_is_view_or_noop(t)) {
+            continue;
+        }
+        if ((t->flags & GGML_TENSOR_FLAG_COMPUTE) && t->src[1] == n0->src[1] &&
+                ggml_cuda_rp_q4_0_mmv_supported(t) && t->src[0]->ne[0] == n0->src[0]->ne[0]) {
+            mms[n++] = t;
+            last = j;
+            continue;
+        }
+        break;
+    }
+    if (n < 2) {
+        return 0;
+    }
+    ggml_cuda_rp_q4_0_mmv_multi(*cuda_ctx, mms, n);
+    return last - i;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -2675,6 +2707,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+
+    if (node->op == GGML_OP_MUL_MAT) {
+        if (int n = ggml_cuda_try_fuse_rp_q4_multi(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
 
     if (node->op == GGML_OP_GET_ROWS) {
         if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {

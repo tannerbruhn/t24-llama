@@ -38,7 +38,7 @@ static bool repack_type_enabled(ggml_type type) {
             return std::string();
         }
         const char * env = getenv("GGML_CUDA_REPACK_TYPES");
-        return "," + std::string(env ? env : "q8_0") + ",";
+        return "," + std::string(env ? env : "q8_0,q4_0") + ",";
     }();
     return !types.empty() && types.find("," + std::string(ggml_type_name(type)) + ",") != std::string::npos;
 }
@@ -53,7 +53,8 @@ bool ggml_cuda_repack_tensor_supported(const ggml_tensor * t) {
     switch (t->type) {
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_MXFP4:
-        case GGML_TYPE_IQ4_NL: {
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_Q4_0: {
             return t->ne[0] % 32 == 0;
         }
         case GGML_TYPE_NVFP4: {
@@ -414,6 +415,7 @@ void repack_host(ggml_type type, const void * blocks, uint8_t * dst, const int64
             repack_mxfp4_host((const block_mxfp4 *) blocks, dst, ne0, ne1);
             break;
         case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_Q4_0:   // byte-identical block layout
             repack_iq4nl_host((const block_iq4_nl *) blocks, dst, ne0, ne1);
             break;
         case GGML_TYPE_NVFP4:

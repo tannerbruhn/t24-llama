@@ -547,6 +547,7 @@ void ggml_cuda_repack_set_tensor_async(int device, cudaStream_t stream,
                     ne1 * qs_str, (int64_t) src_str, (int64_t) dst_str, n_out);
                 break;
             case GGML_TYPE_IQ4_NL:
+            case GGML_TYPE_Q4_0:   // byte-identical block layout
                 repack_iq4nl_kernel<<<grid, block, 0, stream>>>(
                     st.scratch, (uint8_t *) tensor->data, ne1, n_blocks, qs_str,
                     ne1 * qs_str, (int64_t) src_str, (int64_t) dst_str, n_out);

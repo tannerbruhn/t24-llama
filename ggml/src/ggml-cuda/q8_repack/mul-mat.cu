@@ -1,3 +1,4 @@
+#include "mmv-q4-0.cuh"
 // Dense (non-MoE) entry point for repacked Q8_0 weights: quantize src1, then dispatch
 // the mat-vec (single token) or tiled GEMM (multi-token) path per 2D slice.
 #include "repack.cuh"
@@ -57,6 +58,11 @@ void ggml_cuda_mul_mat_repacked(ggml_backend_cuda_context & ctx,
         w = repack_view_get_cached(src0, src0->view_src, stream);
     } else {
         w = (const uint8_t *) src0->data;
+    }
+
+    if (ggml_cuda_rp_q4_0_mmv_supported(dst)) {
+        ggml_cuda_rp_q4_0_mmv(ctx, dst);
+        return;
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
@@ -140,6 +146,10 @@ void ggml_cuda_mul_mat_repacked(ggml_backend_cuda_context & ctx,
                         ggml_cuda_mul_mat_repacked_nc_t<GGML_TYPE_IQ4_NL>(w_i2, xq_c, dst_c,
                             ne00, ne01, nc, (uint32_t) x_stride, dst_s1, stream);
                         break;
+                    case GGML_TYPE_Q4_0:
+                        ggml_cuda_mul_mat_repacked_nc_t<GGML_TYPE_Q4_0>(w_i2, xq_c, dst_c,
+                            ne00, ne01, nc, (uint32_t) x_stride, dst_s1, stream);
+                        break;
                     case GGML_TYPE_Q5_1:
                         ggml_cuda_mul_mat_repacked_nc_t<GGML_TYPE_Q5_1>(w_i2, xq_c, dst_c,
                             ne00, ne01, nc, (uint32_t) x_stride, dst_s1, stream);
@@ -220,7 +230,7 @@ void ggml_cuda_mul_mat_repacked(ggml_backend_cuda_context & ctx,
     for (int64_t col = 0; col < ne11; col += chunk_ne11) {
         const int64_t iter_ne11 = std::min(chunk_ne11, ne11 - col);
         quantize_mmq_q8_1_cuda((const float *) src1->data + col*s11, GGML_TYPE_F32, nullptr, src1_q8_1.get(),
-            wtype, ne10, s11, s12, s13, ne10_padded, iter_ne11, ne12, ne13, stream);
+            wtype == GGML_TYPE_Q4_0 ? GGML_TYPE_IQ4_NL : wtype, ne10, s11, s12, s13, ne10_padded, iter_ne11, ne12, ne13, stream);
 
         for (int64_t i3 = 0; i3 < ne13; i3++) {
         for (int64_t i2 = 0; i2 < ne12; i2++) {
@@ -375,6 +385,12 @@ static void ggml_cuda_mul_mat_repacked_slice(ggml_backend_cuda_context & ctx,
                     w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
                     nullptr, 1, 0, 0, 0);
             } break;
+            case GGML_TYPE_Q4_0: {
+                const dim3 grid((ne01 + 7) / 8, 1, 1);
+                mul_mat_vec_rp<GGML_TYPE_Q4_0, 8, 8, false><<<grid, 512, 0, stream>>>(
+                    w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
+                    nullptr, 1, 0, 0, 0);
+            } break;
             case GGML_TYPE_Q5_1: {
                 const dim3 grid((ne01 + 7) / 8, 1, 1);
                 mul_mat_vec_rp<GGML_TYPE_Q5_1, 8, 8, false><<<grid, 512, 0, stream>>>(
@@ -436,6 +452,12 @@ static void ggml_cuda_mul_mat_repacked_slice(ggml_backend_cuda_context & ctx,
                     w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, (uint32_t) ne11,
                     nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, (uint32_t) ne01);
                 break;
+
+            case GGML_TYPE_Q4_0:
+                mmq_gemm_repacked<false, MMQ_RP_Q8_TN, nrl, GGML_TYPE_Q4_0><<<grid, dim3(64, nrl), 0, stream>>>(
+                    w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, (uint32_t) ne11,
+                    nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, (uint32_t) ne01);
+                break;
             case GGML_TYPE_Q5_1:
                 mmq_gemm_repacked<false, MMQ_RP_Q8_TN, nrl, GGML_TYPE_Q5_1><<<grid, dim3(64, nrl), 0, stream>>>(
                     w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, (uint32_t) ne11,
@@ -480,6 +502,12 @@ static void ggml_cuda_mul_mat_repacked_slice(ggml_backend_cuda_context & ctx,
                 break;
             case GGML_TYPE_IQ4_NL:
                 mmq_gemm_repacked_w32<false, 1, nrl*2, GGML_TYPE_IQ4_NL><<<grid, dim3(32, nrl*2), 0, stream>>>(
+                    w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, (uint32_t) ne11,
+                    nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, (uint32_t) ne01);
+                break;
+
+            case GGML_TYPE_Q4_0:
+                mmq_gemm_repacked_w32<false, 1, nrl*2, GGML_TYPE_Q4_0><<<grid, dim3(32, nrl*2), 0, stream>>>(
                     w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, (uint32_t) ne11,
                     nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, (uint32_t) ne01);
                 break;

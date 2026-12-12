@@ -48,7 +48,7 @@ static __host__ __device__ inline ggml_type ggml_cuda_repack_store_type(const gg
 template <typename T>
 static __host__ __device__ inline T repack_qs_row_stride(ggml_type type, const T ne0) {
     type = ggml_cuda_repack_store_type(type);
-    return repack_qs_stride((type == GGML_TYPE_MXFP4 || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_NVFP4 || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q5_0) ? ne0 / 2 : ne0);
+    return repack_qs_stride((type == GGML_TYPE_MXFP4 || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q4_0 || type == GGML_TYPE_NVFP4 || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q5_0) ? ne0 / 2 : ne0);
 }
 template <typename T>
 static __host__ __device__ inline T repack_scale_row_bytes(ggml_type type, const T ne0) {
@@ -70,6 +70,7 @@ static inline size_t repack_gcn_nbytes(const ggml_type type, const int64_t ne0, 
             return (size_t) ne1 * ((size_t) repack_qs_stride(ne0 / 2) + (size_t)(ne0 / 32));
         // IQ4_NL: the MXFP4 nibble plane with a 2-byte f16 scale plane, 18 B/block = canonical size, VRAM-neutral like the other two.
         case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_Q4_0:
             return (size_t) ne1 * ((size_t) repack_qs_stride(ne0 / 2) + (size_t)(ne0 / 32) * 2);
         // NVFP4: the IQ4_NL nibble plane with two f16 scales per 32 values (one per 16), 20 B per 32 values vs 18 canonical.
         case GGML_TYPE_NVFP4:
@@ -120,6 +121,18 @@ static __device__ __forceinline__ void rp_iq4nl_expand(
     const int2 v3 = get_int_from_table_16((int) nib.w, kvalues_iq4nl);
     lo = make_uint4((uint32_t) v0.x, (uint32_t) v1.x, (uint32_t) v2.x, (uint32_t) v3.x);
     hi = make_uint4((uint32_t) v0.y, (uint32_t) v1.y, (uint32_t) v2.y, (uint32_t) v3.y);
+}
+
+// Q4_0 sub-block: IQ4_NL's nibble layout and lo/hi split, linear values n - 8 instead of a table.
+static __device__ __forceinline__ uint32_t rp_q40_sub8(const uint32_t v) {
+    return ((v | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+}
+static __device__ __forceinline__ void rp_q40_expand(
+        const uint4 nib, uint4 & lo, uint4 & hi) {
+    lo = make_uint4(rp_q40_sub8(nib.x & 0x0F0F0F0Fu), rp_q40_sub8(nib.y & 0x0F0F0F0Fu),
+                    rp_q40_sub8(nib.z & 0x0F0F0F0Fu), rp_q40_sub8(nib.w & 0x0F0F0F0Fu));
+    hi = make_uint4(rp_q40_sub8((nib.x >> 4) & 0x0F0F0F0Fu), rp_q40_sub8((nib.y >> 4) & 0x0F0F0F0Fu),
+                    rp_q40_sub8((nib.z >> 4) & 0x0F0F0F0Fu), rp_q40_sub8((nib.w >> 4) & 0x0F0F0F0Fu));
 }
 
 // Spread one byte's four 2-bit fields into the low 2 bits of each byte lane.
@@ -390,6 +403,43 @@ template <> struct rp_traits<GGML_TYPE_IQ4_NL> {
     }
     static __device__ __forceinline__ void expand_raw(const uint4 raw, uint4 & lo, uint4 & hi) {
         rp_iq4nl_expand(raw, lo, hi);
+    }
+#endif
+};
+
+// Q4_0: IQ4_NL's planes and geometry, linear values (n - 8).
+template <> struct rp_traits<GGML_TYPE_Q4_0> {
+    using slot_t = uint16_t;   // f16 scale
+    static constexpr bool split_scales = false;
+    static constexpr bool affine       = false;
+    // MXFP4's twin: de-aliased nibble rows [ne1 x rs], then an f16 scale plane [ne1 x n_sub], values from kvalues_iq4nl, per-32 scaling with no 0.5 factor, so every kernel takes the Q8_0 epilogue.
+    // Raw nibbles are staged like MXFP4.
+    struct geom {
+        uint32_t rs, rs_u4, n_sub;
+        size_t   dplane_off;
+        __host__ __device__ geom(uint32_t ne0, uint32_t ne1)
+            : rs(repack_qs_row_stride(GGML_TYPE_Q4_0, ne0)), rs_u4(rs >> 4),
+              n_sub(ne0 >> 5), dplane_off((size_t) ne1 * rs) {}
+    };
+    static constexpr bool raw_lds = true;
+#if defined(GGML_USE_HIP) && defined(__gfx906__)
+    static __device__ __forceinline__ void load_w(const uint8_t * __restrict__ wbase,
+            const geom & g, uint32_t wrow, uint32_t sb, uint4 & lo, uint4 & hi, uint16_t & d) {
+        const uint4 * qsp = reinterpret_cast<const uint4 *>(wbase);
+        rp_q40_expand(rp_ldcs_u4(qsp + (size_t) wrow * g.rs_u4 + sb), lo, hi);
+        d = reinterpret_cast<const uint16_t *>(wbase + g.dplane_off)[(size_t) wrow * g.n_sub + sb];
+    }
+    static __device__ __forceinline__ void load_w_raw(const uint8_t * __restrict__ wbase,
+            const geom & g, uint32_t wrow, uint32_t sb, uint4 & raw, uint16_t & d) {
+        const uint4 * qsp = reinterpret_cast<const uint4 *>(wbase);
+        raw = rp_ldcs_u4(qsp + (size_t) wrow * g.rs_u4 + sb);
+        d   = reinterpret_cast<const uint16_t *>(wbase + g.dplane_off)[(size_t) wrow * g.n_sub + sb];
+    }
+    static __device__ __forceinline__ float scale(const uint16_t s) {
+        return __half2float(*reinterpret_cast<const __half *>(&s));
+    }
+    static __device__ __forceinline__ void expand_raw(const uint4 raw, uint4 & lo, uint4 & hi) {
+        rp_q40_expand(raw, lo, hi);
     }
 #endif
 };
@@ -687,7 +737,7 @@ template <> struct rp_traits<GGML_TYPE_Q5_0> {
 };
 
 // One entry per supported repack type - generates the dispatch switches.
-#define RP_FOREACH_TYPE(X)     X(GGML_TYPE_Q8_0)          X(GGML_TYPE_MXFP4)          X(GGML_TYPE_IQ4_NL)          X(GGML_TYPE_NVFP4)          X(GGML_TYPE_Q6_K)          X(GGML_TYPE_Q4_K)          X(GGML_TYPE_Q5_K)          X(GGML_TYPE_Q5_1)          X(GGML_TYPE_Q5_0)
+#define RP_FOREACH_TYPE(X)     X(GGML_TYPE_Q8_0)          X(GGML_TYPE_MXFP4)          X(GGML_TYPE_IQ4_NL)          X(GGML_TYPE_Q4_0)          X(GGML_TYPE_NVFP4)          X(GGML_TYPE_Q6_K)          X(GGML_TYPE_Q4_K)          X(GGML_TYPE_Q5_K)          X(GGML_TYPE_Q5_1)          X(GGML_TYPE_Q5_0)
 void repack_q8_0_host(const block_q8_0 * blocks, uint8_t * dst, const int64_t ne0, const int64_t ne1);
 void repack_mxfp4_host(const block_mxfp4 * blocks, uint8_t * dst, const int64_t ne0, const int64_t ne1);
 void repack_iq4nl_host(const block_iq4_nl * blocks, uint8_t * dst, const int64_t ne0, const int64_t ne1);
