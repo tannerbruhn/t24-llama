@@ -1,5 +1,6 @@
 #include "q8_repack/repack.cuh"
 #include "q8_repack/mmv-q4-0.cuh"
+#include "q8_repack/norm-q.cuh"
 #include "fusion.cuh"
 #include "graph.cuh"
 #include "binbcast.cuh"
@@ -3256,7 +3257,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
-        ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        if (!ggml_cuda_rp_try_rms_norm_mul_q(*cuda_ctx, node, cgraph->nodes[i + 1])) {
+            ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        }
         return 1;
     }
 
