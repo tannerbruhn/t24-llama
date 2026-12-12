@@ -1,15 +1,18 @@
-// gfx906 branch: single-token mat-vec for Q4_0 and Q8_0 weights in the repacked layout.
+// gfx906 branch: single-token mat-vec for Q4_0 and Q8_0 weights in the repacked layout (dense and MoE experts).
 //
-// The repacked Q4_0 matrix is a nibble plane [ne01 x rs] (one aligned 16-byte chunk per 32-value block:
-// low nibbles = values 0..15, high nibbles = values 16..31) followed by an f16 scale plane [ne01 x n_sub].
-// Every lane of a wave streams consecutive 16-byte chunks of one row, so each weight byte is fetched with
-// a full-width aligned load - what the canonical 18-byte GGUF blocks cannot do.
+// A repacked matrix is a quant plane [ne01 x rs] followed by an f16 scale plane [ne01 x n_sub]. The plane is read
+// in aligned 16-byte CHUNKS: one chunk is a whole Q4_0 block (low nibbles = values 0..15, high = 16..31) or half a
+// Q8_0 block. Consecutive lanes of a lane group read consecutive chunks of one row, so every weight byte comes in
+// through a full-width aligned load - what the canonical 18/34-byte GGUF blocks cannot do.
 //
-// The activation is quantized to an aligned plane too: int8 [ne00] + half2 {d, sum} [ne00/32]. The block
-// dot is d_w * (d_x * sum(n * q) - 8 * sum_x), so the nibbles go to sdot4 unsigned (0..15) with no -8 pass.
+// The activation is quantized to an aligned plane too: int8 [ne00] + half2 {d, sum} [ne00/32]. Q4_0's block dot is
+// d_w * (d_x * sum(n * q) - 8 * sum_x), so the nibbles go to sdot4 unsigned (0..15) with no -8 pass.
 //
-// One launch can cover up to RP_Q4_MAX_MATS matrices that share the activation (q/k/v, gate/up): waves are
-// assigned to matrices by global wave index, so small matrices stop paying a launch and a ramp each.
+// LPR lanes work on one row (8..64), so a wave covers (64/LPR) x R rows; short rows (MoE down: 22 blocks) use small
+// lane groups instead of idling most of the wave. U chunk-columns of loads are in flight per lane before any math.
+//
+// Dense: one launch covers up to RP_Q4_MAX_MATS matrices that share the activation (k/v, gate/up), waves assigned to
+// matrices by global wave index. MoE: blockIdx.y is the expert slot; the expert id is read on the device.
 
 #include "mmv-q4-0.cuh"
 #include "repack.cuh"
@@ -51,32 +54,71 @@ struct rp_q4_mats {
     int             n;
 };
 
-// WT = Q4_0 (one 16-byte nibble chunk per block, value n - 8) or Q8_0 (two 16-byte chunks, signed values).
-// R rows per wave, U block-columns of loads in flight per lane before any arithmetic.
-template <ggml_type WT, int R, int U>
-static __global__ void __launch_bounds__(256) rp_q4_0_mmv(
-        const rp_q4_mats mats, const int8_t * __restrict__ xq, const half2 * __restrict__ xds, const uint32_t ne00) {
+struct rp_q4_ids {
+    const uint8_t * w;              // expert 0
+    size_t          expert_stride;  // bytes per expert matrix
+    const int32_t * ids;            // [n_used] for the single token
+    float *         dst;            // dst column of slot k at dst + k * dst_s1
+    uint32_t        dst_s1;
+    uint32_t        ne11;           // activation columns: 1 (shared) or n_used (one per slot)
+    uint32_t        ne01;
+};
+
+template <ggml_type WT, int LPR, int R, int U, bool ID>
+static __global__ void __launch_bounds__(256) rp_mmv(
+        const rp_q4_mats mats, const rp_q4_ids idp, const int8_t * __restrict__ xq, const half2 * __restrict__ xds,
+        const uint32_t ne00) {
 #if defined(GGML_USE_HIP) && defined(__gfx906__)
-    // wave-uniform: readfirstlane keeps the matrix index (and every pointer picked by it) in scalar registers
-    const uint32_t wave = __builtin_amdgcn_readfirstlane(blockIdx.x * blockDim.y + threadIdx.y);
-    int m = 0;
+    constexpr int G  = 64 / LPR;                          // row groups per wave
+    constexpr int SH = WT == GGML_TYPE_Q8_0 ? 1 : 0;      // chunks per block = 1 << SH
+
+    const uint8_t * w;
+    float *         dst;
+    uint32_t        ne01;
+    uint32_t        wave_local;
+    const int8_t  * xqm  = xq;
+    const half2   * xdsm = xds;
+    if constexpr (ID) {
+        const uint32_t slot = blockIdx.y;
+        const int32_t  e    = idp.ids[slot];
+        if (e < 0) {
+            return;
+        }
+        w          = idp.w + (size_t) e * idp.expert_stride;
+        dst        = idp.dst + (size_t) slot * idp.dst_s1;
+        ne01       = idp.ne01;
+        wave_local = __builtin_amdgcn_readfirstlane(blockIdx.x * blockDim.y + threadIdx.y);
+        const uint32_t col = idp.ne11 == 1 ? 0 : slot;
+        xqm  = xq  + (size_t) col * ne00;
+        xdsm = xds + (size_t) col * (ne00 / 32);
+    } else {
+        // wave-uniform: readfirstlane keeps the matrix index (and every pointer picked by it) in scalar registers
+        const uint32_t wave = __builtin_amdgcn_readfirstlane(blockIdx.x * blockDim.y + threadIdx.y);
+        int m = 0;
 #pragma unroll
-    for (int k = 0; k < RP_Q4_MAX_MATS - 1; ++k) {
-        m += (k < mats.n - 1 && wave >= mats.wave_end[k]) ? 1 : 0;
+        for (int k = 0; k < RP_Q4_MAX_MATS - 1; ++k) {
+            m += (k < mats.n - 1 && wave >= mats.wave_end[k]) ? 1 : 0;
+        }
+        if (wave >= mats.wave_end[m]) {
+            return;
+        }
+        w          = mats.w[m];
+        dst        = mats.dst[m];
+        ne01       = mats.ne01[m];
+        wave_local = wave - (m > 0 ? mats.wave_end[m - 1] : 0);
     }
-    if (wave >= mats.wave_end[m]) {
-        return;
-    }
-    const uint32_t ne01 = mats.ne01[m];
-    const uint32_t row0 = (wave - (m > 0 ? mats.wave_end[m - 1] : 0)) * R;
 
     const typename rp_traits<WT>::geom g(ne00, ne01);
-    constexpr int CH = WT == GGML_TYPE_Q8_0 ? 2 : 1;   // 16-byte chunks per 32-value block
-    const uint32_t lane = threadIdx.x;
+    const uint32_t n_ch = g.n_sub << SH;
+    const uint32_t li   = threadIdx.x % LPR;               // lane within the row group
+    const uint32_t row0 = (wave_local * G + threadIdx.x / LPR) * R;
+    if (wave_local * G * R >= ne01) {
+        return;
+    }
 
-    const uint4    * qsp = reinterpret_cast<const uint4 *>(mats.w[m]);
-    const uint16_t * dp  = reinterpret_cast<const uint16_t *>(mats.w[m] + g.dplane_off);
-    const uint4    * x4  = reinterpret_cast<const uint4 *>(xq);
+    const uint4    * qsp = reinterpret_cast<const uint4 *>(w);
+    const uint16_t * dp  = reinterpret_cast<const uint16_t *>(w + g.dplane_off);
+    const uint4    * x4  = reinterpret_cast<const uint4 *>(xqm);
 
     size_t rq[R];
     size_t rd[R];
@@ -89,55 +131,53 @@ static __global__ void __launch_bounds__(256) rp_q4_0_mmv(
         acc[r] = 0.0f;
     }
 
-    for (uint32_t sb0 = lane; sb0 < g.n_sub; sb0 += 64 * U) {
-        // all U x R weight loads go out before any arithmetic; out-of-range columns re-read sb0 and are skipped
-        uint4    q[U][R][CH];
+    for (uint32_t c0 = li; c0 < n_ch; c0 += LPR * U) {
+        // all U x R weight loads go out before any arithmetic; out-of-range chunks re-read c0 and are skipped
+        uint4    q[U][R];
         uint16_t d[U][R];
 #pragma unroll
         for (int u = 0; u < U; ++u) {
-            const uint32_t sb = sb0 + 64 * u < g.n_sub ? sb0 + 64 * u : sb0;
+            const uint32_t c = c0 + LPR * u < n_ch ? c0 + LPR * u : c0;
 #pragma unroll
             for (int r = 0; r < R; ++r) {
-#pragma unroll
-                for (int c = 0; c < CH; ++c) {
-                    q[u][r][c] = qsp[rq[r] + CH * sb + c];
-                }
-                d[u][r] = dp[rd[r] + sb];
+                q[u][r] = qsp[rq[r] + c];
+                d[u][r] = dp[rd[r] + (c >> SH)];
             }
         }
 #pragma unroll
         for (int u = 0; u < U; ++u) {
-            const uint32_t sb = sb0 + 64 * u;
-            if (u > 0 && sb >= g.n_sub) {
+            const uint32_t c = c0 + LPR * u;
+            if (u > 0 && c >= n_ch) {
                 break;
             }
-            const uint4  x0 = x4[2 * sb];
-            const uint4  x1 = x4[2 * sb + 1];
-            const float2 ds = __half22float2(xds[sb]);
+            const float2 ds = __half22float2(xdsm[c >> SH]);
+            if constexpr (WT == GGML_TYPE_Q8_0) {
+                const uint4 x = x4[c];
 #pragma unroll
-            for (int r = 0; r < R; ++r) {
-                const float dw = __half2float(*reinterpret_cast<const __half *>(&d[u][r]));
-                int s = 0;
-                if constexpr (WT == GGML_TYPE_Q8_0) {
-                    s = ggml_cuda_dp4a((int) q[u][r][0].x, (int) x0.x, s);
-                    s = ggml_cuda_dp4a((int) q[u][r][0].y, (int) x0.y, s);
-                    s = ggml_cuda_dp4a((int) q[u][r][0].z, (int) x0.z, s);
-                    s = ggml_cuda_dp4a((int) q[u][r][0].w, (int) x0.w, s);
-                    s = ggml_cuda_dp4a((int) q[u][r][1].x, (int) x1.x, s);
-                    s = ggml_cuda_dp4a((int) q[u][r][1].y, (int) x1.y, s);
-                    s = ggml_cuda_dp4a((int) q[u][r][1].z, (int) x1.z, s);
-                    s = ggml_cuda_dp4a((int) q[u][r][1].w, (int) x1.w, s);
-                    acc[r] += dw * ds.x * (float) s;
-                } else {
+                for (int r = 0; r < R; ++r) {
+                    int s = 0;
+                    s = ggml_cuda_dp4a((int) q[u][r].x, (int) x.x, s);
+                    s = ggml_cuda_dp4a((int) q[u][r].y, (int) x.y, s);
+                    s = ggml_cuda_dp4a((int) q[u][r].z, (int) x.z, s);
+                    s = ggml_cuda_dp4a((int) q[u][r].w, (int) x.w, s);
+                    acc[r] += __half2float(*reinterpret_cast<const __half *>(&d[u][r])) * ds.x * (float) s;
+                }
+            } else {
+                const uint4 x0 = x4[2 * c];
+                const uint4 x1 = x4[2 * c + 1];
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
                     const uint32_t mk = 0x0F0F0F0Fu;
-                    s = ggml_cuda_dp4a((int) (q[u][r][0].x & mk),        (int) x0.x, s);
-                    s = ggml_cuda_dp4a((int) (q[u][r][0].y & mk),        (int) x0.y, s);
-                    s = ggml_cuda_dp4a((int) (q[u][r][0].z & mk),        (int) x0.z, s);
-                    s = ggml_cuda_dp4a((int) (q[u][r][0].w & mk),        (int) x0.w, s);
-                    s = ggml_cuda_dp4a((int) ((q[u][r][0].x >> 4) & mk), (int) x1.x, s);
-                    s = ggml_cuda_dp4a((int) ((q[u][r][0].y >> 4) & mk), (int) x1.y, s);
-                    s = ggml_cuda_dp4a((int) ((q[u][r][0].z >> 4) & mk), (int) x1.z, s);
-                    s = ggml_cuda_dp4a((int) ((q[u][r][0].w >> 4) & mk), (int) x1.w, s);
+                    int s = 0;
+                    s = ggml_cuda_dp4a((int) (q[u][r].x & mk),        (int) x0.x, s);
+                    s = ggml_cuda_dp4a((int) (q[u][r].y & mk),        (int) x0.y, s);
+                    s = ggml_cuda_dp4a((int) (q[u][r].z & mk),        (int) x0.z, s);
+                    s = ggml_cuda_dp4a((int) (q[u][r].w & mk),        (int) x0.w, s);
+                    s = ggml_cuda_dp4a((int) ((q[u][r].x >> 4) & mk), (int) x1.x, s);
+                    s = ggml_cuda_dp4a((int) ((q[u][r].y >> 4) & mk), (int) x1.y, s);
+                    s = ggml_cuda_dp4a((int) ((q[u][r].z >> 4) & mk), (int) x1.z, s);
+                    s = ggml_cuda_dp4a((int) ((q[u][r].w >> 4) & mk), (int) x1.w, s);
+                    const float dw = __half2float(*reinterpret_cast<const __half *>(&d[u][r]));
                     acc[r] += dw * (ds.x * (float) s - 8.0f * ds.y);
                 }
             }
@@ -146,10 +186,9 @@ static __global__ void __launch_bounds__(256) rp_q4_0_mmv(
 
 #pragma unroll
     for (int r = 0; r < R; ++r) {
-        acc[r] = warp_reduce_sum<64>(acc[r]);
+        acc[r] = warp_reduce_sum<LPR>(acc[r]);
     }
-    if (lane == 0) {
-        float * dst = mats.dst[m];
+    if (li == 0) {
 #pragma unroll
         for (int r = 0; r < R; ++r) {
             if (row0 + r < ne01) {
@@ -158,95 +197,7 @@ static __global__ void __launch_bounds__(256) rp_q4_0_mmv(
         }
     }
 #else
-    GGML_UNUSED_VARS(mats, xq, xds, ne00);
-    NO_DEVICE_CODE;
-#endif
-}
-
-// Q8_0: one lane per 16-byte CHUNK (half a block), so consecutive lanes read consecutive bytes exactly as in
-// the Q4_0 path; lanes 2k and 2k+1 share block k's scale. Same matrix grouping as rp_q4_0_mmv.
-template <int R, int U>
-static __global__ void __launch_bounds__(256) rp_q8_0_mmv(
-        const rp_q4_mats mats, const int8_t * __restrict__ xq, const half2 * __restrict__ xds, const uint32_t ne00) {
-#if defined(GGML_USE_HIP) && defined(__gfx906__)
-    const uint32_t wave = __builtin_amdgcn_readfirstlane(blockIdx.x * blockDim.y + threadIdx.y);
-    int m = 0;
-#pragma unroll
-    for (int k = 0; k < RP_Q4_MAX_MATS - 1; ++k) {
-        m += (k < mats.n - 1 && wave >= mats.wave_end[k]) ? 1 : 0;
-    }
-    if (wave >= mats.wave_end[m]) {
-        return;
-    }
-    const uint32_t ne01 = mats.ne01[m];
-    const uint32_t row0 = (wave - (m > 0 ? mats.wave_end[m - 1] : 0)) * R;
-
-    const rp_traits<GGML_TYPE_Q8_0>::geom g(ne00, ne01);
-    const uint32_t n_ch = 2 * g.n_sub;
-    const uint32_t lane = threadIdx.x;
-
-    const uint4    * qsp = reinterpret_cast<const uint4 *>(mats.w[m]);
-    const uint16_t * dp  = reinterpret_cast<const uint16_t *>(mats.w[m] + g.dplane_off);
-    const uint4    * x4  = reinterpret_cast<const uint4 *>(xq);
-
-    size_t rq[R];
-    size_t rd[R];
-    float  acc[R];
-#pragma unroll
-    for (int r = 0; r < R; ++r) {
-        const uint32_t row = min(row0 + r, ne01 - 1);
-        rq[r]  = (size_t) row * g.rs_u4;
-        rd[r]  = (size_t) row * g.n_sub;
-        acc[r] = 0.0f;
-    }
-
-    for (uint32_t c0 = lane; c0 < n_ch; c0 += 64 * U) {
-        uint4    q[U][R];
-        uint16_t d[U][R];
-#pragma unroll
-        for (int u = 0; u < U; ++u) {
-            const uint32_t c = c0 + 64 * u < n_ch ? c0 + 64 * u : c0;
-#pragma unroll
-            for (int r = 0; r < R; ++r) {
-                q[u][r] = qsp[rq[r] + c];
-                d[u][r] = dp[rd[r] + (c >> 1)];
-            }
-        }
-#pragma unroll
-        for (int u = 0; u < U; ++u) {
-            const uint32_t c = c0 + 64 * u;
-            if (u > 0 && c >= n_ch) {
-                break;
-            }
-            const uint4 x  = x4[c];
-            const float dx = __low2float(xds[c >> 1]);
-#pragma unroll
-            for (int r = 0; r < R; ++r) {
-                int s = 0;
-                s = ggml_cuda_dp4a((int) q[u][r].x, (int) x.x, s);
-                s = ggml_cuda_dp4a((int) q[u][r].y, (int) x.y, s);
-                s = ggml_cuda_dp4a((int) q[u][r].z, (int) x.z, s);
-                s = ggml_cuda_dp4a((int) q[u][r].w, (int) x.w, s);
-                acc[r] += __half2float(*reinterpret_cast<const __half *>(&d[u][r])) * dx * (float) s;
-            }
-        }
-    }
-
-#pragma unroll
-    for (int r = 0; r < R; ++r) {
-        acc[r] = warp_reduce_sum<64>(acc[r]);
-    }
-    if (lane == 0) {
-        float * dst = mats.dst[m];
-#pragma unroll
-        for (int r = 0; r < R; ++r) {
-            if (row0 + r < ne01) {
-                dst[row0 + r] = acc[r];
-            }
-        }
-    }
-#else
-    GGML_UNUSED_VARS(mats, xq, xds, ne00);
+    GGML_UNUSED_VARS(mats, idp, xq, xds, ne00);
     NO_DEVICE_CODE;
 #endif
 }
@@ -261,27 +212,49 @@ bool ggml_cuda_rp_q4_0_multi_enabled() {
     return on && ggml_cuda_rp_q4_0_mmv_enabled();
 }
 
-// a repacked Q4_0/Q8_0 weight times a single F32 token: what rp_q4_0_mmv computes
+static bool rp_mmv_type_ok(const ggml_type t) {
+    static const bool q8 = rp_q4_env("GGML_CUDA_RP_Q8_MMV", 1) != 0;
+    return t == GGML_TYPE_Q4_0 || (q8 && t == GGML_TYPE_Q8_0);
+}
+
+// a repacked Q4_0/Q8_0 weight times a single F32 token: what rp_mmv computes
 bool ggml_cuda_rp_q4_0_mmv_supported(const ggml_tensor * mm) {
     if (mm->op != GGML_OP_MUL_MAT || !ggml_cuda_rp_q4_0_mmv_enabled()) {
         return false;
     }
     const ggml_tensor * src0 = mm->src[0];
     const ggml_tensor * src1 = mm->src[1];
-    static const bool q8 = rp_q4_env("GGML_CUDA_RP_Q8_MMV", 1) != 0;
-    return (src0->type == GGML_TYPE_Q4_0 || (q8 && src0->type == GGML_TYPE_Q8_0)) &&
+    return rp_mmv_type_ok(src0->type) &&
            src0->view_src == nullptr && src0->ne[2] == 1 && src0->ne[3] == 1 &&
            ggml_cuda_repack_mul_mat_should_fire(src0) &&
            src1->type == GGML_TYPE_F32 && src1->ne[1] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
            src1->nb[0] == sizeof(float) && mm->type == GGML_TYPE_F32 && ggml_is_contiguous(mm);
 }
 
-// Single-entry cache of the quantized activation, valid within one graph pass: q/k/v and gate/up read the same
+// MUL_MAT_ID for one token on repacked Q4_0/Q8_0 experts
+bool ggml_cuda_rp_q4_0_mmv_id_supported(const ggml_tensor * mm) {
+    static const bool on = rp_q4_env("GGML_CUDA_RP_MMV_ID", 1) != 0;
+    if (!on || mm->op != GGML_OP_MUL_MAT_ID || !ggml_cuda_rp_q4_0_mmv_enabled()) {
+        return false;
+    }
+    const ggml_tensor * src0 = mm->src[0];
+    const ggml_tensor * src1 = mm->src[1];
+    const ggml_tensor * ids  = mm->src[2];
+    const int64_t n_used = ids->ne[0];
+    return rp_mmv_type_ok(src0->type) && src0->view_src == nullptr && src0->ne[3] == 1 &&
+           ggml_cuda_repack_mul_mat_should_fire(src0) &&
+           src1->type == GGML_TYPE_F32 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+           (src1->ne[1] == 1 || src1->ne[1] == n_used) && ggml_is_contiguous(src1) &&
+           ids->ne[1] == 1 && ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) &&
+           mm->type == GGML_TYPE_F32 && ggml_is_contiguous(mm) && mm->ne[1] == n_used && mm->ne[2] == 1;
+}
+
+// Single-entry cache of the quantized activation, valid within one graph pass: k/v and gate/up read the same
 // src1, so it is quantized once. The buffer is allocated once outside stream capture and never moved, so a
 // captured HIP graph keeps pointing at valid memory. Keyed like the mmvq q8_1 cache (same pass counter).
 uint64_t ggml_cuda_mmvq_q8_cache_gen(int device);
 struct rp_q4_xcache {
-    const ggml_tensor * t = nullptr; const void * data = nullptr; int64_t ne0 = 0; uint64_t gen = 0;
+    const ggml_tensor * t = nullptr; const void * data = nullptr; int64_t ne0 = 0; int64_t ne1 = 0; uint64_t gen = 0;
     char * buf = nullptr; size_t cap = 0;
 };
 static rp_q4_xcache g_rp_q4_xcache[GGML_CUDA_MAX_DEVICES];
@@ -291,15 +264,13 @@ static bool rp_q4_capturing(cudaStream_t stream) {
     return hipStreamIsCapturing(stream, &st) == hipSuccess && st != hipStreamCaptureStatusNone;
 }
 
-void ggml_cuda_rp_q4_0_mmv_multi(ggml_backend_cuda_context & ctx, const ggml_tensor * const * mms, const int n) {
-    GGML_ASSERT(n >= 1 && n <= RP_Q4_MAX_MATS);
-    const ggml_tensor * src1 = mms[0]->src[1];
-    const int64_t       ne00 = mms[0]->src[0]->ne[0];
+// quantize ncols contiguous columns of src1 (or reuse them from earlier in this pass); returns the plane base:
+// the int8 plane of all columns first (column k at + k*ne00), then the half2 plane (column k at + k*ne00/32)
+static char * rp_quantize_src1(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const int64_t ne00,
+        const int64_t ncols, ggml_cuda_pool_alloc<char> & own) {
     cudaStream_t stream = ctx.stream();
-
-    // quantize the activation once (or reuse it from an earlier call in this pass)
     static const bool use_cache = rp_q4_env("GGML_CUDA_RP_Q4_XCACHE", 1) != 0;
-    const size_t xbytes = ne00 + (ne00 / 32) * sizeof(half2);
+    const size_t xbytes = ncols * (ne00 + (ne00 / 32) * sizeof(half2));
     rp_q4_xcache & c = g_rp_q4_xcache[ctx.device];
     if (use_cache && c.buf == nullptr && !rp_q4_capturing(stream)) {
         c.cap = (size_t) 4 << 20;
@@ -309,57 +280,137 @@ void ggml_cuda_rp_q4_0_mmv_multi(ggml_backend_cuda_context & ctx, const ggml_ten
             c.cap = 0;
         }
     }
-    ggml_cuda_pool_alloc<char> xown(ctx.pool());
     char * xb;
     bool   hit = false;
     if (use_cache && c.buf != nullptr && xbytes <= c.cap) {
         const uint64_t gen = ggml_cuda_mmvq_q8_cache_gen(ctx.device);
-        hit = c.t == src1 && c.data == src1->data && c.ne0 == ne00 && c.gen == gen;
-        c.t = src1; c.data = src1->data; c.ne0 = ne00; c.gen = gen;
+        hit = c.t == src1 && c.data == src1->data && c.ne0 == ne00 && c.ne1 == ncols && c.gen == gen;
+        c.t = src1; c.data = src1->data; c.ne0 = ne00; c.ne1 = ncols; c.gen = gen;
         xb = c.buf;
     } else {
-        xb = xown.alloc(xbytes);
+        xb = own.alloc(xbytes);
     }
-    int8_t * xq  = (int8_t *) xb;
-    half2  * xds = (half2 *) (xb + ne00);
     if (!hit) {
-        rp_q4_0_quantize_x<<<(ne00 + 255) / 256, 256, 0, stream>>>((const float *) src1->data, xq, xds, (int) ne00);
+        rp_q4_0_quantize_x<<<(ne00 * ncols + 255) / 256, 256, 0, stream>>>(
+            (const float *) src1->data, (int8_t *) xb, (half2 *) (xb + ncols * ne00), (int) (ne00 * ncols));
     }
+    return xb;
+}
 
+// lanes per row and chunk-columns in flight. Measured on Gemma 4 / Qwen3 (tg128, 150 W): more lanes per row (more
+// loads in flight) beats fewer idle lanes: 64 lanes from 128 chunks up, 32 below (Gemma 4: 106.5 with 16 lanes for
+// the 704-wide MoE down rows, 107.2 with 32; 102.6 with a rule that minimised idle lanes).
+template <ggml_type WT>
+static void rp_pick_shape(const int64_t ne00, const bool moe, int & lpr, int & u) {
+    const int64_t n_ch = (ne00 / 32) << (WT == GGML_TYPE_Q8_0 ? 1 : 0);
+    static const int u_q8 = rp_q4_env("GGML_CUDA_RP_Q8_UNROLL", 4);
+    static const int u_q4 = rp_q4_env("GGML_CUDA_RP_Q4_UNROLL", 2);
+    static const int lpr_dense = rp_q4_env("GGML_CUDA_RP_LPR_DENSE", 0);
+    static const int lpr_moe   = rp_q4_env("GGML_CUDA_RP_LPR_MOE", 0);
+    const int forced = moe ? lpr_moe : lpr_dense;
+    lpr = forced == 64 || forced == 32 || forced == 16 || forced == 8 ? forced : n_ch >= 128 ? 64 : 32;
+    u   = WT == GGML_TYPE_Q8_0 ? u_q8 : u_q4;
+    // a second (or fourth) chunk-column that no lane of the group ever reaches only costs registers
+    while (u > 1 && (int64_t) lpr * (u / 2) >= n_ch) {
+        u /= 2;
+    }
+}
+
+template <ggml_type WT, bool ID>
+static void rp_mmv_launch(const rp_q4_mats & mats, const rp_q4_ids & idp, const int8_t * xq, const half2 * xds,
+        const int64_t ne00, const uint32_t waves, const uint32_t slots, const int lpr, const int u, cudaStream_t stream) {
     constexpr int R = 2;
     constexpr int W = 4;   // waves per workgroup
-    static const int U = rp_q4_env("GGML_CUDA_RP_Q4_UNROLL", 2);
+    const dim3 grid((waves + W - 1) / W, slots, 1);
+    const dim3 block(64, W, 1);
+#define RP_MMV_CASE(L, UU) \
+    if (lpr == L && u == UU) { rp_mmv<WT, L, R, UU, ID><<<grid, block, 0, stream>>>(mats, idp, xq, xds, (uint32_t) ne00); return; }
+    if constexpr (WT == GGML_TYPE_Q8_0) {
+        RP_MMV_CASE(64, 4) RP_MMV_CASE(32, 4) RP_MMV_CASE(16, 4) RP_MMV_CASE(8, 4)
+        RP_MMV_CASE(64, 2) RP_MMV_CASE(32, 2) RP_MMV_CASE(16, 2) RP_MMV_CASE(8, 2)
+    } else {
+        RP_MMV_CASE(64, 2) RP_MMV_CASE(32, 2) RP_MMV_CASE(16, 2) RP_MMV_CASE(8, 2)
+    }
+    RP_MMV_CASE(64, 1) RP_MMV_CASE(32, 1) RP_MMV_CASE(16, 1) RP_MMV_CASE(8, 1)
+#undef RP_MMV_CASE
+    GGML_ABORT("rp_mmv: no instance for lpr %d u %d", lpr, u);
+}
+
+void ggml_cuda_rp_q4_0_mmv_multi(ggml_backend_cuda_context & ctx, const ggml_tensor * const * mms, const int n) {
+    GGML_ASSERT(n >= 1 && n <= RP_Q4_MAX_MATS);
+    const ggml_tensor * src1 = mms[0]->src[1];
+    const int64_t       ne00 = mms[0]->src[0]->ne[0];
+    const ggml_type     wt   = mms[0]->src[0]->type;
+
+    ggml_cuda_pool_alloc<char> xown(ctx.pool());
+    char * xb = rp_quantize_src1(ctx, src1, ne00, 1, xown);
+
+    int lpr, u;
+    if (wt == GGML_TYPE_Q8_0) {
+        rp_pick_shape<GGML_TYPE_Q8_0>(ne00, false, lpr, u);
+    } else {
+        rp_pick_shape<GGML_TYPE_Q4_0>(ne00, false, lpr, u);
+    }
+    const uint32_t rows_per_wave = (64 / lpr) * 2;
     rp_q4_mats mats = {};
     uint32_t waves = 0;
     for (int k = 0; k < n; ++k) {
-        GGML_ASSERT(mms[k]->src[0]->ne[0] == ne00 && mms[k]->src[1] == src1 && mms[k]->src[0]->type == mms[0]->src[0]->type);
+        GGML_ASSERT(mms[k]->src[0]->ne[0] == ne00 && mms[k]->src[1] == src1 && mms[k]->src[0]->type == wt);
         mats.w[k]    = (const uint8_t *) mms[k]->src[0]->data;
         mats.dst[k]  = (float *) mms[k]->data;
         mats.ne01[k] = (uint32_t) mms[k]->src[0]->ne[1];
-        waves       += (mats.ne01[k] + R - 1) / R;
+        waves       += (mats.ne01[k] + rows_per_wave - 1) / rows_per_wave;
         mats.wave_end[k] = waves;
     }
     mats.n = n;
-    const dim3 grid((waves + W - 1) / W, 1, 1);
-    if (mms[0]->src[0]->type == GGML_TYPE_Q8_0) {
-        static const int U8 = rp_q4_env("GGML_CUDA_RP_Q8_UNROLL", 4);
-        if (U8 == 8) {
-            rp_q8_0_mmv<R, 8><<<grid, dim3(64, W, 1), 0, stream>>>(mats, xq, xds, (uint32_t) ne00);
-        } else if (U8 == 4) {
-            rp_q8_0_mmv<R, 4><<<grid, dim3(64, W, 1), 0, stream>>>(mats, xq, xds, (uint32_t) ne00);
-        } else if (U8 == 2) {
-            rp_q8_0_mmv<R, 2><<<grid, dim3(64, W, 1), 0, stream>>>(mats, xq, xds, (uint32_t) ne00);
-        } else {
-            rp_q8_0_mmv<R, 1><<<grid, dim3(64, W, 1), 0, stream>>>(mats, xq, xds, (uint32_t) ne00);
-        }
-    } else if (U == 2) {
-        rp_q4_0_mmv<GGML_TYPE_Q4_0, R, 2><<<grid, dim3(64, W, 1), 0, stream>>>(mats, xq, xds, (uint32_t) ne00);
+    const rp_q4_ids idp = {};
+    if (wt == GGML_TYPE_Q8_0) {
+        rp_mmv_launch<GGML_TYPE_Q8_0, false>(mats, idp, (const int8_t *) xb, (const half2 *) (xb + ne00), ne00, waves, 1, lpr, u, ctx.stream());
     } else {
-        rp_q4_0_mmv<GGML_TYPE_Q4_0, R, 1><<<grid, dim3(64, W, 1), 0, stream>>>(mats, xq, xds, (uint32_t) ne00);
+        rp_mmv_launch<GGML_TYPE_Q4_0, false>(mats, idp, (const int8_t *) xb, (const half2 *) (xb + ne00), ne00, waves, 1, lpr, u, ctx.stream());
     }
     CUDA_CHECK(cudaGetLastError());
 }
 
 void ggml_cuda_rp_q4_0_mmv(ggml_backend_cuda_context & ctx, const ggml_tensor * mm) {
     ggml_cuda_rp_q4_0_mmv_multi(ctx, &mm, 1);
+}
+
+void ggml_cuda_rp_q4_0_mmv_id(ggml_backend_cuda_context & ctx, const ggml_tensor * mm) {
+    const ggml_tensor * src0 = mm->src[0];
+    const ggml_tensor * src1 = mm->src[1];
+    const ggml_tensor * ids  = mm->src[2];
+    const int64_t ne00   = src0->ne[0];
+    const int64_t ne01   = src0->ne[1];
+    const int64_t n_used = ids->ne[0];
+    const ggml_type wt   = src0->type;
+
+    ggml_cuda_pool_alloc<char> xown(ctx.pool());
+    char * xb = rp_quantize_src1(ctx, src1, ne00, src1->ne[1], xown);
+
+    int lpr, u;
+    if (wt == GGML_TYPE_Q8_0) {
+        rp_pick_shape<GGML_TYPE_Q8_0>(ne00, true, lpr, u);
+    } else {
+        rp_pick_shape<GGML_TYPE_Q4_0>(ne00, true, lpr, u);
+    }
+    const uint32_t rows_per_wave = (64 / lpr) * 2;
+    rp_q4_ids idp;
+    idp.w             = (const uint8_t *) src0->data;
+    idp.expert_stride = repack_gcn_nbytes(wt, ne00, ne01);
+    idp.ids           = (const int32_t *) ids->data;
+    idp.dst           = (float *) mm->data;
+    idp.dst_s1        = (uint32_t) (mm->nb[1] / sizeof(float));
+    idp.ne11          = (uint32_t) src1->ne[1];
+    idp.ne01          = (uint32_t) ne01;
+    const rp_q4_mats mats = {};
+    const uint32_t waves = (ne01 + rows_per_wave - 1) / rows_per_wave;
+    const int8_t * xq  = (const int8_t *) xb;
+    const half2  * xds = (const half2 *) (xb + src1->ne[1] * ne00);
+    if (wt == GGML_TYPE_Q8_0) {
+        rp_mmv_launch<GGML_TYPE_Q8_0, true>(mats, idp, xq, xds, ne00, waves, (uint32_t) n_used, lpr, u, ctx.stream());
+    } else {
+        rp_mmv_launch<GGML_TYPE_Q4_0, true>(mats, idp, xq, xds, ne00, waves, (uint32_t) n_used, lpr, u, ctx.stream());
+    }
+    CUDA_CHECK(cudaGetLastError());
 }

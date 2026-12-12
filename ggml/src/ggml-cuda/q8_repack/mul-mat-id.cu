@@ -8,10 +8,15 @@
 #include "../mmq.cuh"
 #include "../mmid.cuh"
 #include "mmid-bounds.cuh"
+#include "mmv-q4-0.cuh"
 
 void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
         ggml_tensor * dst) {
+    if (ggml_cuda_rp_q4_0_mmv_id_supported(dst)) {
+        ggml_cuda_rp_q4_0_mmv_id(ctx, dst);
+        return;
+    }
     const ggml_type wtype = ggml_cuda_repack_store_type(src0->type);
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
