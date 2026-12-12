@@ -35,6 +35,7 @@
 #include "ggml-cuda/internal-ops.cuh"
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mmq.cuh"
+#include "ggml-cuda/q8_repack/mmv-q4-0.cuh"
 #include "ggml-cuda/q8_repack/repack.cuh"
 #include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmvf.cuh"
@@ -2348,6 +2349,10 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return false;
     }
 
+    if (src0->type == GGML_TYPE_Q4_K && ggml_cuda_rp_q4_0_mmv_supported(dst)) {
+        ggml_cuda_rp_q4_0_mmv(ctx, dst);   // canonical Q4_K, no repack
+        return false;
+    }
     if (ggml_cuda_repack_mul_mat_should_fire(src0)) {
         ggml_cuda_mul_mat_repacked(ctx, src0, src1, dst);
         return false;
@@ -2454,6 +2459,10 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
+    if (src0->type == GGML_TYPE_Q4_K && ggml_cuda_rp_q4_0_mmv_id_supported(dst)) {
+        ggml_cuda_rp_q4_0_mmv_id(ctx, dst);   // canonical Q4_K experts, no repack
+        return false;
+    }
     if (ggml_cuda_repack_mul_mat_should_fire(src0)) {
         ggml_cuda_mul_mat_id_repacked(ctx, src0, src1, ids, dst);
         return false;
