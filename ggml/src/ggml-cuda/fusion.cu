@@ -2682,7 +2682,7 @@ static int ggml_cuda_try_fuse_rp_glu(ggml_backend_cuda_context * cuda_ctx, ggml_
     if (a->op != GGML_OP_MUL_MAT || b->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU) {
         return 0;
     }
-    if (!ggml_cuda_rp_q4_0_mmv_supported(a) || !ggml_cuda_rp_q4_0_mmv_supported(b) || a->src[1] != b->src[1] || a->src[1]->ne[1] != 1 || a->src[0]->type == GGML_TYPE_Q4_K ||
+    if (!ggml_cuda_rp_q4_0_mmv_supported(a) || !ggml_cuda_rp_q4_0_mmv_supported(b) || a->src[1] != b->src[1] || a->src[1]->ne[1] != 1 || a->src[0]->type == GGML_TYPE_Q4_K || a->src[0]->type == GGML_TYPE_Q5_K ||
             ggml_get_src_scale(a, 0) != nullptr || ggml_get_src_scale(b, 0) != nullptr ||
             a->src[0]->type != b->src[0]->type || !ggml_are_same_shape(a->src[0], b->src[0])) {
         return 0;
