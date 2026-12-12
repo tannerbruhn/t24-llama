@@ -2686,7 +2686,7 @@ static int ggml_cuda_try_fuse_rp_q4_multi(ggml_backend_cuda_context * cuda_ctx, 
             continue;
         }
         if ((t->flags & GGML_TENSOR_FLAG_COMPUTE) && t->src[1] == n0->src[1] &&
-                ggml_cuda_rp_q4_0_mmv_supported(t) && t->src[0]->ne[0] == n0->src[0]->ne[0]) {
+                ggml_cuda_rp_q4_0_mmv_supported(t) && t->src[0]->ne[0] == n0->src[0]->ne[0] && t->src[0]->type == n0->src[0]->type) {
             mms[n++] = t;
             last = j;
             continue;
