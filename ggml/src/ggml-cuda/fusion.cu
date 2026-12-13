@@ -2710,6 +2710,47 @@ static int ggml_cuda_try_fuse_rp_glu(ggml_backend_cuda_context * cuda_ctx, ggml_
     return 2;
 }
 
+// gfx906 repack, MoE: gate and up expert mat-vecs (one token, repacked Q4_0/Q8_0, same ids and src1) and their
+// SwiGLU/GeGLU as one launch writing the GLU output [ne01, n_used]. Either matmul order.
+static int ggml_cuda_try_fuse_rp_glu_id(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (!ggml_cuda_rp_glu_id_enabled() || i + 2 >= cgraph->n_nodes || !cuda_ctx->stream_context().concurrent_events.empty()) {
+        return 0;
+    }
+    const ggml_tensor * a   = cgraph->nodes[i];
+    const ggml_tensor * b   = cgraph->nodes[i + 1];
+    ggml_tensor *       glu = cgraph->nodes[i + 2];
+    if (a->op != GGML_OP_MUL_MAT_ID || b->op != GGML_OP_MUL_MAT_ID || glu->op != GGML_OP_GLU) {
+        return 0;
+    }
+    const ggml_type wt = a->src[0]->type;
+    if ((wt != GGML_TYPE_Q4_0 && wt != GGML_TYPE_Q8_0) || b->src[0]->type != wt ||
+            !ggml_cuda_rp_q4_0_mmv_id_supported(a) || !ggml_cuda_rp_q4_0_mmv_id_supported(b) ||
+            a->src[1] != b->src[1] || a->src[2] != b->src[2] || !ggml_are_same_shape(a->src[0], b->src[0]) ||
+            ggml_get_src_scale(a, 0) != nullptr || ggml_get_src_scale(b, 0) != nullptr) {
+        return 0;
+    }
+    const ggml_glu_op op = ggml_get_glu_op(glu);
+    const int act = op == GGML_GLU_OP_SWIGLU ? 1 : op == GGML_GLU_OP_GEGLU ? 2 : 0;
+    if (act == 0 || ggml_get_op_params_i32(glu, 1) != 0 || glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) ||
+            !ggml_are_same_shape(glu, a)) {
+        return 0;
+    }
+    const ggml_tensor * gate = glu->src[0];
+    const ggml_tensor * up   = glu->src[1];
+    if (!((gate == a && up == b) || (gate == b && up == a))) {
+        return 0;
+    }
+    if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU }, { i + 2 })) {
+        return 0;
+    }
+    const int out_nodes[] = { i + 2 };
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out_nodes, 1, a->src[1])) {
+        return 0;
+    }
+    ggml_cuda_rp_mmv_glu_id(*cuda_ctx, gate, up, glu, act);
+    return 2;
+}
+
 // gfx906 repack: up to RP_Q4_MAX_MATS consecutive single-token Q4_0 mat-vecs reading one src1 (q/k/v, gate/up)
 // run as a single launch. View/no-op nodes between them are allowed; anything else ends the group.
 static int ggml_cuda_try_fuse_rp_q4_multi(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
@@ -2749,6 +2790,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     ggml_tensor * node = cgraph->nodes[i];
 
+    if (node->op == GGML_OP_MUL_MAT_ID) {
+        if (int n = ggml_cuda_try_fuse_rp_glu_id(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
     if (node->op == GGML_OP_MUL_MAT) {
         if (int n = ggml_cuda_try_fuse_rp_glu(cuda_ctx, cgraph, i)) {
             return n;

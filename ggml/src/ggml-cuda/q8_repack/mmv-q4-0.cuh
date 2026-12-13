@@ -19,5 +19,9 @@ void ggml_cuda_rp_q4_0_mmv_id(ggml_backend_cuda_context & ctx, const ggml_tensor
 bool ggml_cuda_rp_glu_enabled();
 void ggml_cuda_rp_mmv_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
         ggml_tensor * glu, int act);
+// MoE, one token: gate/up expert mat-vecs (same ids, same src1, repacked Q4_0/Q8_0) and their GLU in one launch
+bool ggml_cuda_rp_glu_id_enabled();
+void ggml_cuda_rp_mmv_glu_id(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
+        ggml_tensor * glu, int act);
 // claim the activation cache for t (planes written by the caller); nullptr if unavailable
 char * ggml_cuda_rp_xcache_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * t, int64_t ne00);

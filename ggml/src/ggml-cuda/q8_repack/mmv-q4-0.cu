@@ -67,6 +67,7 @@ struct rp_q4_mats {
 
 struct rp_q4_ids {
     const uint8_t * w;              // expert 0
+    const uint8_t * w2;             // GLU mode: expert 0 of the up matrix (w is the gate)
     size_t          expert_stride;  // bytes per expert matrix
     const int32_t * ids;            // [n_used] for the single token
     float *         dst;            // dst column of slot k at dst + k * dst_s1
@@ -97,6 +98,7 @@ static __global__ void __launch_bounds__(256) rp_mmv(
     constexpr uint32_t KQO = K5 ? 48 : 16;
 
     const uint8_t * w;
+    const uint8_t * w1 = mats.w[1];   // GLU: the up matrix (per expert in ID mode)
     float *         dst;
     uint32_t        ne01;
     uint32_t        wave_local;
@@ -109,6 +111,9 @@ static __global__ void __launch_bounds__(256) rp_mmv(
             return;
         }
         w          = idp.w + (size_t) e * idp.expert_stride;
+        if constexpr (GLU != 0) {
+            w1 = idp.w2 + (size_t) e * idp.expert_stride;
+        }
         dst        = idp.dst + (size_t) slot * idp.dst_s1;
         ne01       = idp.ne01;
         wave_local = __builtin_amdgcn_readfirstlane(blockIdx.x * blockDim.y + threadIdx.y);
@@ -153,7 +158,7 @@ static __global__ void __launch_bounds__(256) rp_mmv(
     const uint8_t  * wb[NM];
 #pragma unroll
     for (int mm = 0; mm < NM; ++mm) {
-        const uint8_t * wm = mm == 0 ? w : mats.w[1];
+        const uint8_t * wm = mm == 0 ? w : w1;
         wb[mm]  = wm;
         qsp[mm] = reinterpret_cast<const uint4 *>(wm);
         if constexpr (KQ) {
@@ -471,6 +476,11 @@ bool ggml_cuda_rp_q4_0_mmv_supported(const ggml_tensor * mm) {
 }
 
 // MUL_MAT_ID for one token on repacked Q4_0/Q8_0 experts
+bool ggml_cuda_rp_glu_id_enabled() {
+    static const bool on = rp_q4_env("GGML_CUDA_RP_GLU_ID", 1) != 0;
+    return on;
+}
+
 bool ggml_cuda_rp_q4_0_mmv_id_supported(const ggml_tensor * mm) {
     static const bool on = rp_q4_env("GGML_CUDA_RP_MMV_ID", 1) != 0;
     if (!on || mm->op != GGML_OP_MUL_MAT_ID || !ggml_cuda_rp_q4_0_mmv_enabled()) {
@@ -769,6 +779,57 @@ void ggml_cuda_rp_mmv_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * g
     } else {
         if (act == 1) rp_mmv_launch<GGML_TYPE_Q4_0, false, 1>(mats, idp, xq, xds, ne00, waves, 1, lpr, u, stream);
         else          rp_mmv_launch<GGML_TYPE_Q4_0, false, 2>(mats, idp, xq, xds, ne00, waves, 1, lpr, u, stream);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// MoE, one token: act(gate_exps[e] x) * (up_exps[e] x) for every used expert in one launch, written to glu [ne01, n_used]
+void ggml_cuda_rp_mmv_glu_id(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
+        ggml_tensor * glu, const int act) {
+    const ggml_tensor * src0 = gate->src[0];
+    const ggml_tensor * src1 = gate->src[1];
+    const ggml_tensor * ids  = gate->src[2];
+    const int64_t ne00   = src0->ne[0];
+    const int64_t ne01   = src0->ne[1];
+    const int64_t n_used = ids->ne[0];
+    const ggml_type wt   = src0->type;
+    GGML_ASSERT(up->src[1] == src1 && up->src[2] == ids && up->src[0]->type == wt && ggml_are_same_shape(up->src[0], src0));
+    GGML_ASSERT(wt == GGML_TYPE_Q4_0 || wt == GGML_TYPE_Q8_0);
+    GGML_ASSERT(act == 1 || act == 2);
+
+    ggml_cuda_pool_alloc<char> xown(ctx.pool());
+    char * xb = rp_quantize_src1(ctx, src1, ne00, src1->ne[1], xown);
+
+    int lpr, u;
+    if (wt == GGML_TYPE_Q8_0) {
+        rp_pick_shape<GGML_TYPE_Q8_0>(ne00, true, lpr, u);
+    } else {
+        rp_pick_shape<GGML_TYPE_Q4_0>(ne00, true, lpr, u);
+    }
+    if (lpr < 32) {
+        lpr = 32;   // GLU instances exist for 64/32 lanes only
+    }
+    const uint32_t rows_per_wave = (64 / lpr) * 1;   // R = 1 in GLU mode
+    rp_q4_ids idp;
+    idp.w             = (const uint8_t *) src0->data;
+    idp.w2            = (const uint8_t *) up->src[0]->data;
+    idp.expert_stride = repack_gcn_nbytes(wt, ne00, ne01);
+    idp.ids           = (const int32_t *) ids->data;
+    idp.dst           = (float *) glu->data;
+    idp.dst_s1        = (uint32_t) (glu->nb[1] / sizeof(float));
+    idp.ne11          = (uint32_t) src1->ne[1];
+    idp.ne01          = (uint32_t) ne01;
+    const rp_q4_mats mats = {};
+    const uint32_t waves = (ne01 + rows_per_wave - 1) / rows_per_wave;
+    const int8_t * xq  = (const int8_t *) xb;
+    const half2  * xds = (const half2 *) (xb + src1->ne[1] * ne00);
+    cudaStream_t stream = ctx.stream();
+    if (wt == GGML_TYPE_Q8_0) {
+        if (act == 1) rp_mmv_launch<GGML_TYPE_Q8_0, true, 1>(mats, idp, xq, xds, ne00, waves, (uint32_t) n_used, lpr, u, stream);
+        else          rp_mmv_launch<GGML_TYPE_Q8_0, true, 2>(mats, idp, xq, xds, ne00, waves, (uint32_t) n_used, lpr, u, stream);
+    } else {
+        if (act == 1) rp_mmv_launch<GGML_TYPE_Q4_0, true, 1>(mats, idp, xq, xds, ne00, waves, (uint32_t) n_used, lpr, u, stream);
+        else          rp_mmv_launch<GGML_TYPE_Q4_0, true, 2>(mats, idp, xq, xds, ne00, waves, (uint32_t) n_used, lpr, u, stream);
     }
     CUDA_CHECK(cudaGetLastError());
 }
