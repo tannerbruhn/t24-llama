@@ -833,3 +833,138 @@ void ggml_cuda_rp_mmv_glu_id(ggml_backend_cuda_context & ctx, const ggml_tensor 
     }
     CUDA_CHECK(cudaGetLastError());
 }
+
+// MoE down projection + router-weighted sum over the used experts (+ the residual ADD), one token, repacked Q4_0.
+// A workgroup is one wave per used-expert slot over the same rows. Each slot's dot product follows rp_mmv's lane
+// order (same lane count, chunk order and reduction), the slot results go through LDS, and wave 0 sums them in slot
+// order exactly as moe_weighted_reduction_f32 does, then adds the residual: bit-identical to the unfused nodes.
+template <int LPR, int R>
+static __global__ void __launch_bounds__(512) rp_mmv_down_red(
+        const uint8_t * __restrict__ w0, const size_t expert_stride, const int32_t * __restrict__ ids,
+        const float * __restrict__ weights, const int8_t * __restrict__ xq, const half2 * __restrict__ xds,
+        const float * __restrict__ residual, float * __restrict__ dst, const uint32_t ne00, const uint32_t ne01) {
+#if defined(GGML_USE_HIP) && defined(__gfx906__)
+    constexpr int G = 64 / LPR;
+    __shared__ float part[8][G * R];
+    const uint32_t slot = threadIdx.y;
+    const uint32_t li   = threadIdx.x % LPR;
+    const uint32_t grp  = threadIdx.x / LPR;
+    const uint32_t row0 = (blockIdx.x * G + grp) * R;
+    const int32_t  e    = ids[slot];
+    const typename rp_traits<GGML_TYPE_Q4_0>::geom g(ne00, ne01);
+    const uint8_t  * wb  = w0 + (size_t) e * expert_stride;
+    const uint4    * qsp = reinterpret_cast<const uint4 *>(wb);
+    const uint16_t * dp  = reinterpret_cast<const uint16_t *>(wb + g.dplane_off);
+    const uint4    * x4  = reinterpret_cast<const uint4 *>(xq + (size_t) slot * ne00);
+    const half2    * xd  = xds + (size_t) slot * (ne00 / 32);
+
+    size_t rq[R];
+    size_t rd[R];
+    float  acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const uint32_t row = min(row0 + r, ne01 - 1);
+        rq[r]  = (size_t) row * g.rs_u4;
+        rd[r]  = (size_t) row * g.n_sub;
+        acc[r] = 0.0f;
+    }
+    for (uint32_t c = li; c < g.n_sub; c += LPR) {
+        uint4    q[R];
+        uint16_t d[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            q[r] = qsp[rq[r] + c];
+            d[r] = dp[rd[r] + c];
+        }
+        const uint4  x0  = x4[2 * c];
+        const uint4  x1  = x4[2 * c + 1];
+        const half2  dsh = xd[c];
+        const float  dx  = __low2float(dsh);
+        const int    sq  = (int) *(reinterpret_cast<const int16_t *>(&dsh) + 1);
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint32_t mk = 0x0F0F0F0Fu;
+            int s = 0;
+            s = ggml_cuda_dp4a((int) (q[r].x & mk),        (int) x0.x, s);
+            s = ggml_cuda_dp4a((int) (q[r].y & mk),        (int) x0.y, s);
+            s = ggml_cuda_dp4a((int) (q[r].z & mk),        (int) x0.z, s);
+            s = ggml_cuda_dp4a((int) (q[r].w & mk),        (int) x0.w, s);
+            s = ggml_cuda_dp4a((int) ((q[r].x >> 4) & mk), (int) x1.x, s);
+            s = ggml_cuda_dp4a((int) ((q[r].y >> 4) & mk), (int) x1.y, s);
+            s = ggml_cuda_dp4a((int) ((q[r].z >> 4) & mk), (int) x1.z, s);
+            s = ggml_cuda_dp4a((int) ((q[r].w >> 4) & mk), (int) x1.w, s);
+            const float dw = __half2float(*reinterpret_cast<const __half *>(&d[r]));
+            acc[r] += dw * dx * (float) (s - 8 * sq);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        acc[r] = warp_reduce_sum<LPR>(acc[r]);
+    }
+    if (li == 0) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            part[slot][grp * R + r] = acc[r];
+        }
+    }
+    __syncthreads();
+    if (slot == 0 && li == 0) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint32_t row = row0 + r;
+            if (row < ne01) {
+                float sum = (part[0][grp * R + r] * 1.0f) * weights[0];
+                for (uint32_t k = 1; k < blockDim.y; ++k) {
+                    sum += (part[k][grp * R + r] * 1.0f) * weights[k];
+                }
+                dst[row] = residual != nullptr ? sum + residual[row] : sum;
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(w0, expert_stride, ids, weights, xq, xds, residual, dst, ne00, ne01);
+    NO_DEVICE_CODE;
+#endif
+}
+
+bool ggml_cuda_rp_down_red_enabled() {
+    static const bool on = rp_q4_env("GGML_CUDA_RP_DOWN_RED", 1) != 0;
+    return on;
+}
+
+void ggml_cuda_rp_mmv_down_red(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const ggml_tensor * weights,
+        const ggml_tensor * residual, ggml_tensor * dst) {
+    const ggml_tensor * src0 = mm->src[0];
+    const ggml_tensor * src1 = mm->src[1];
+    const ggml_tensor * ids  = mm->src[2];
+    const int64_t ne00   = src0->ne[0];
+    const int64_t ne01   = src0->ne[1];
+    const int64_t n_used = ids->ne[0];
+    GGML_ASSERT(src0->type == GGML_TYPE_Q4_0 && n_used >= 1 && n_used <= 8 && src1->ne[1] == n_used);
+    GGML_ASSERT(ggml_nelements(weights) == n_used && ggml_nelements(dst) == ne01);
+
+    ggml_cuda_pool_alloc<char> xown(ctx.pool());
+    char * xb = rp_quantize_src1(ctx, src1, ne00, n_used, xown);
+    int lpr, u;
+    rp_pick_shape<GGML_TYPE_Q4_0>(ne00, true, lpr, u);
+    constexpr int R = 2;
+    const int rows_per_wg = (64 / lpr) * R;
+    const dim3 grid((unsigned) ((ne01 + rows_per_wg - 1) / rows_per_wg), 1, 1);
+    const dim3 block(64, (unsigned) n_used, 1);
+    const uint8_t * w  = (const uint8_t *) src0->data;
+    const size_t    es = repack_gcn_nbytes(GGML_TYPE_Q4_0, ne00, ne01);
+    const int32_t * id = (const int32_t *) ids->data;
+    const float   * wt = (const float *) weights->data;
+    const int8_t  * xq = (const int8_t *) xb;
+    const half2   * xd = (const half2 *) (xb + n_used * ne00);
+    const float   * rs = residual ? (const float *) residual->data : nullptr;
+    float         * o  = (float *) dst->data;
+    cudaStream_t stream = ctx.stream();
+    switch (lpr) {
+        case 64: rp_mmv_down_red<64, R><<<grid, block, 0, stream>>>(w, es, id, wt, xq, xd, rs, o, (uint32_t) ne00, (uint32_t) ne01); break;
+        case 32: rp_mmv_down_red<32, R><<<grid, block, 0, stream>>>(w, es, id, wt, xq, xd, rs, o, (uint32_t) ne00, (uint32_t) ne01); break;
+        case 16: rp_mmv_down_red<16, R><<<grid, block, 0, stream>>>(w, es, id, wt, xq, xd, rs, o, (uint32_t) ne00, (uint32_t) ne01); break;
+        default: rp_mmv_down_red< 8, R><<<grid, block, 0, stream>>>(w, es, id, wt, xq, xd, rs, o, (uint32_t) ne00, (uint32_t) ne01); break;
+    }
+    CUDA_CHECK(cudaGetLastError());
+}

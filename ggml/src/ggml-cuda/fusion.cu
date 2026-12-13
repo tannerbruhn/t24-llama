@@ -2751,6 +2751,59 @@ static int ggml_cuda_try_fuse_rp_glu_id(ggml_backend_cuda_context * cuda_ctx, gg
     return 2;
 }
 
+
+// gfx906 repack, MoE: the down MUL_MAT_ID (one token, repacked Q4_0, one activation column per used expert), the
+// router-weighted sum over experts that follows it, and the residual ADD after that when present, as one launch.
+static int ggml_cuda_try_fuse_rp_down_red(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (!ggml_cuda_rp_down_red_enabled() || i + 1 >= cgraph->n_nodes || !cuda_ctx->stream_context().concurrent_events.empty()) {
+        return 0;
+    }
+    const ggml_tensor * mm = cgraph->nodes[i];
+    if (mm->op != GGML_OP_MUL_MAT_ID || mm->src[0]->type != GGML_TYPE_Q4_0 || !ggml_cuda_rp_q4_0_mmv_id_supported(mm) ||
+            mm->src[2]->ne[0] > 8 || mm->src[1]->ne[1] != mm->src[2]->ne[0] || ggml_get_src_scale(mm, 0) != nullptr) {
+        return 0;
+    }
+    ggml_cuda_moe_weighted_reduction_match match;
+    if (!ggml_cuda_match_moe_weighted_reduction(cgraph, i + 1, match) || match.experts != mm || match.expert_scale != nullptr) {
+        return 0;
+    }
+    int last = i + match.node_count;   // the reduction's output node
+    ggml_tensor *       out      = match.dst;
+    const ggml_tensor * residual = nullptr;
+    if (last + 1 < cgraph->n_nodes) {
+        ggml_tensor * add = cgraph->nodes[last + 1];
+        if (add->op == GGML_OP_ADD && add->type == GGML_TYPE_F32 && ggml_is_contiguous(add) && ggml_are_same_shape(add, out) &&
+                (add->src[0] == out) != (add->src[1] == out)) {
+            const ggml_tensor * other = add->src[0] == out ? add->src[1] : add->src[0];
+            if (other->type == GGML_TYPE_F32 && ggml_is_contiguous(other) && ggml_are_same_shape(other, out)) {
+                residual = other;
+                out      = add;
+                last     = last + 1;
+            }
+        }
+    }
+    // with the residual ADD first, then without it (an in-place ADD into the residual fails the overlap check)
+    for (int pass = residual != nullptr ? 0 : 1; pass < 2; ++pass) {
+        if (pass == 1 && residual != nullptr) {
+            residual = nullptr;
+            out      = match.dst;
+            last     = i + match.node_count;
+        }
+        const int count = last - i + 1;
+        std::vector<ggml_op> ops(count);
+        for (int k = 0; k < count; ++k) {
+            ops[k] = cgraph->nodes[i + k]->op;
+        }
+        if (!ggml_can_fuse_subgraph(cgraph, i, count, ops.data(), &last, 1) ||
+                !ggml_cuda_check_fusion_memory_ranges(cgraph, i, count, &last, 1, mm->src[1])) {
+            continue;
+        }
+        ggml_cuda_rp_mmv_down_red(*cuda_ctx, mm, match.weights, residual, out);
+        return count - 1;
+    }
+    return 0;
+}
+
 // gfx906 repack: up to RP_Q4_MAX_MATS consecutive single-token Q4_0 mat-vecs reading one src1 (q/k/v, gate/up)
 // run as a single launch. View/no-op nodes between them are allowed; anything else ends the group.
 static int ggml_cuda_try_fuse_rp_q4_multi(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
@@ -2791,6 +2844,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     ggml_tensor * node = cgraph->nodes[i];
 
     if (node->op == GGML_OP_MUL_MAT_ID) {
+        if (int n = ggml_cuda_try_fuse_rp_down_red(cuda_ctx, cgraph, i)) {
+            return n;
+        }
         if (int n = ggml_cuda_try_fuse_rp_glu_id(cuda_ctx, cgraph, i)) {
             return n;
         }

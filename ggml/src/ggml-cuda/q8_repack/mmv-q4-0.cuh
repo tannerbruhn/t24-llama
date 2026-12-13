@@ -23,5 +23,10 @@ void ggml_cuda_rp_mmv_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * g
 bool ggml_cuda_rp_glu_id_enabled();
 void ggml_cuda_rp_mmv_glu_id(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
         ggml_tensor * glu, int act);
+// MoE, one token: down expert mat-vecs (repacked Q4_0, one activation column per used expert) + the router-weighted
+// sum over experts (+ optional residual), bit-identical to the unfused nodes; dst is [ne01]
+bool ggml_cuda_rp_down_red_enabled();
+void ggml_cuda_rp_mmv_down_red(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const ggml_tensor * weights,
+        const ggml_tensor * residual, ggml_tensor * dst);
 // claim the activation cache for t (planes written by the caller); nullptr if unavailable
 char * ggml_cuda_rp_xcache_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * t, int64_t ne00);
