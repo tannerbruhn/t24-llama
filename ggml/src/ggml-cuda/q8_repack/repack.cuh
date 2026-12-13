@@ -21,6 +21,10 @@ inline bool ggml_cuda_repack_mul_mat_should_fire(const ggml_tensor *) {
     return false;
 }
 
+inline bool ggml_cuda_repack_is_rowscale(const ggml_tensor *) {
+    return false;
+}
+
 inline void ggml_cuda_repack_set_tensor_async(
         int, cudaStream_t, ggml_tensor *, const void *, size_t, size_t) {
     GGML_ABORT("repacked weights are unavailable on MUSA");
@@ -76,6 +80,11 @@ ggml_backend_buffer_type_t ggml_backend_cuda_repack_buffer_type(int device);
 bool ggml_cuda_repack_tensor_supported(const ggml_tensor * t);
 
 bool ggml_cuda_repack_mul_mat_should_fire(const ggml_tensor * src0);
+
+// True for a repacked Q4_0 tensor whose blocks share one scale per row (a W4-row file in the Q4_0 container),
+// detected from the canonical bytes at upload. Kernels may then read one scale slot per row: same values, so
+// results are bit-identical, with ~1/9 fewer weight bytes from memory. GGML_CUDA_RP_ROWSCALE=0 turns it off.
+bool ggml_cuda_repack_is_rowscale(const ggml_tensor * t);
 
 // Async-upload path: canonical chunks stage into per-device scratch and the
 // device-side repack kernel runs when the tensor completes. The scratch is

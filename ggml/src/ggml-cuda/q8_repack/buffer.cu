@@ -8,6 +8,8 @@
 #include "ggml-backend-impl.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <iterator>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -69,6 +71,98 @@ static void repack_witness(const ggml_tensor * tensor, int device) {
     }
 }
 
+// ---- W4-row detection --------------------------------------------------------
+// A W4-row file stores per-row-scale weights in the Q4_0 container: every block of a row carries the same d.
+// The canonical bytes are scanned as they arrive (file order, any chunking): block b's d is bytes 18b, 18b+1.
+// Tensors that pass are recorded by device address; the mat-vec then reads one scale slot per row. The values
+// are identical either way, so a wrong "no" only costs speed. Out-of-order chunks give up (per-block reads).
+struct rowscale_scan {
+    size_t   pos  = 0;
+    uint16_t dcur = 0;
+    uint8_t  lo   = 0;
+    bool     ok   = true;
+};
+static std::mutex                               s_rs_mutex;
+static std::map<const ggml_tensor *, rowscale_scan> s_rs_scan;   // in progress
+static std::map<const void *, int64_t>          s_rowscale;    // device address -> ne1 (rows)
+
+static bool rowscale_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_RP_ROWSCALE");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
+static void rowscale_feed(const ggml_tensor * t, const uint8_t * data, size_t offset, size_t size) {
+    if (t->type != GGML_TYPE_Q4_0 || !rowscale_enabled()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(s_rs_mutex);
+    if (offset == 0) {
+        s_rs_scan[t] = rowscale_scan();
+        s_rowscale.erase(t->data);
+    }
+    auto it = s_rs_scan.find(t);
+    if (it == s_rs_scan.end()) {
+        return;
+    }
+    rowscale_scan & s = it->second;
+    if (offset != s.pos) {
+        s.ok = false;
+    }
+    const size_t n_sub = (size_t) t->ne[0] / 32;
+    const size_t end   = offset + size;
+    for (size_t p = offset; s.ok && p < end;) {
+        const size_t b = p / 18;
+        const size_t o = p % 18;
+        if (o == 0) {
+            s.lo = data[p - offset];
+            p += 1;
+        } else if (o == 1) {
+            const uint16_t d = (uint16_t) (s.lo | (data[p - offset] << 8));
+            if (b % n_sub == 0) {
+                s.dcur = d;
+            } else if (d != s.dcur) {
+                s.ok = false;
+            }
+            p = (b + 1) * 18;
+        } else {
+            p = (b + 1) * 18;
+        }
+    }
+    s.pos = end;
+    if (s.pos == ggml_nbytes(t)) {
+        if (s.ok) {
+            s_rowscale[t->data] = t->ne[1] * t->ne[2];
+            static bool s_said = false;
+            if (!s_said) {
+                s_said = true;
+                GGML_LOG_WARN("q8_repack: one scale per row (W4-row) in Q4_0 tensors (first: %s)\n", t->name);
+            }
+        }
+        s_rs_scan.erase(it);
+    }
+}
+
+static void rowscale_purge(const void * base, size_t size) {
+    std::lock_guard<std::mutex> lock(s_rs_mutex);
+    const char * lo = (const char *) base;
+    for (auto it = s_rowscale.begin(); it != s_rowscale.end();) {
+        const char * a = (const char *) it->first;
+        it = (a >= lo && a < lo + size) ? s_rowscale.erase(it) : std::next(it);
+    }
+}
+
+bool ggml_cuda_repack_is_rowscale(const ggml_tensor * t) {
+    if (t->type != GGML_TYPE_Q4_0 || t->view_src != nullptr || !rowscale_enabled()) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(s_rs_mutex);
+    auto it = s_rowscale.find(t->data);
+    return it != s_rowscale.end() && it->second == t->ne[1] * t->ne[2];
+}
+
 static void repack_and_upload(ggml_backend_buffer_t buffer, ggml_tensor * tensor,
         const uint8_t * src) {
     ggml_backend_cuda_repack_buffer_type_context * ctx =
@@ -84,6 +178,7 @@ static void repack_and_upload(ggml_backend_buffer_t buffer, ggml_tensor * tensor
     const size_t need       = dst_stride * ne2;
 
     repack_witness(tensor, ctx->device);
+    rowscale_feed(tensor, src, 0, ggml_nbytes(tensor));
     // Pinned double-buffered upload scratch per device: repack into one slot,
     // launch the H2D asynchronously on a dedicated stream, and only wait when
     // the slot comes around again. Hides the upload behind the next tensor's
@@ -526,6 +621,7 @@ void ggml_cuda_repack_set_tensor_async(int device, cudaStream_t stream,
         repack_witness(tensor, device);
     }
     GGML_ASSERT(offset + size <= total);
+    rowscale_feed(tensor, (const uint8_t *) data, offset, size);
     CUDA_CHECK(cudaMemcpyAsync(st.scratch + offset, data, size, cudaMemcpyHostToDevice, stream));
     st.received += size;
 
@@ -752,6 +848,7 @@ static void ggml_backend_cuda_repack_buffer_free_buffer(ggml_backend_buffer_t bu
         (ggml_backend_cuda_repack_buffer_type_context *) buffer->buft->context;
     repack_view_cache_purge(ctx->device, ggml_backend_buffer_get_base(buffer),
         ggml_backend_buffer_get_size(buffer));
+    rowscale_purge(ggml_backend_buffer_get_base(buffer), ggml_backend_buffer_get_size(buffer));
     if (s_cuda_free_buffer != nullptr) {
         s_cuda_free_buffer(buffer);
     }

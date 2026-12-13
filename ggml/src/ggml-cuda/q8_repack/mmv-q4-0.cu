@@ -61,6 +61,8 @@ struct rp_q4_mats {
     uint32_t        ne01[RP_Q4_MAX_MATS];
     uint32_t        wave_end[RP_Q4_MAX_MATS];   // inclusive prefix sum of waves per matrix
     int             n;
+    uint32_t        rs_mask;                    // bit k: matrix k is Q4_0 with one scale per row (W4-row)
+    uint32_t        rs_late;                    // RS kernel: row scale after the lane reduction (1) or per term (0)
 };
 
 struct rp_q4_ids {
@@ -77,11 +79,13 @@ struct rp_q4_ids {
 // each wave computes the same rows of both and writes act(gate) * up to mats.dst[0] (formulas as in unary.cuh).
 // NC > 1 (dense only): NC activation columns (small-batch decode, e.g. 2 server slots); each weight chunk is loaded
 // once and dotted with every column. Column j of the planes at xq + j*ne00, xds + j*ne00/32; dst column j at + j*ne01.
-template <ggml_type WT, int LPR, int R, int U, bool ID, int GLU = 0, int NC = 1>
+// RS (Q4_0, every matrix of the launch W4-row): one scale per row, read once and applied after the reduction.
+template <ggml_type WT, int LPR, int R, int U, bool ID, int GLU = 0, int NC = 1, bool RS = false>
 static __global__ void __launch_bounds__(256) rp_mmv(
         const rp_q4_mats mats, const rp_q4_ids idp, const int8_t * __restrict__ xq, const half2 * __restrict__ xds,
         const uint32_t ne00) {
     static_assert(NC == 1 || (!ID && GLU == 0), "multi-column only for plain dense mat-vec");
+    static_assert(!RS || (WT == GGML_TYPE_Q4_0 && !ID), "row scale: dense Q4_0 only");
 #if defined(GGML_USE_HIP) && defined(__gfx906__)
     constexpr int G  = 64 / LPR;                          // row groups per wave
     constexpr int SH = WT == GGML_TYPE_Q8_0 ? 1 : 0;      // chunks per block = 1 << SH
@@ -179,6 +183,17 @@ static __global__ void __launch_bounds__(256) rp_mmv(
         }
     }
 
+    float dws[NM][R];
+    if constexpr (RS) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+#pragma unroll
+            for (int mm = 0; mm < NM; ++mm) {
+                dws[mm][r] = __half2float(*reinterpret_cast<const __half *>(&dp[mm][rd[r]]));
+            }
+        }
+    }
+
     for (uint32_t c0 = li; c0 < n_ch; c0 += LPR * U) {
         // all U x R (x NM) weight loads go out before any arithmetic; out-of-range chunks re-read c0 and are skipped
         uint4    q[NM][U][R];
@@ -222,7 +237,7 @@ static __global__ void __launch_bounds__(256) rp_mmv(
                         }
                         ks[mm][u][r] = sc0 | (m0 << 8) | (sc1 << 16) | (m1 << 24);
                         kd[mm][u][r] = hdr.x;
-                    } else {
+                    } else if constexpr (!RS) {
                         d[mm][u][r] = dp[mm][rd[r] + (c >> SH)];
                     }
                 }
@@ -322,8 +337,12 @@ static __global__ void __launch_bounds__(256) rp_mmv(
                         // sum(n * q) - 8 * sum(q) = sum((n - 8) * q), exact in integers: the block's integer sum of q
                         // sits in the high half of the {d, sum} slot (a float sum in half precision nearly cancels
                         // against d * sum(n * q) and cost KLD 0.0040 vs 0.00075 on Qwen3-8B Q4_0)
-                        const float dw = __half2float(*reinterpret_cast<const __half *>(&d[mm][u][r]));
-                        acc[j][mm][r] += dw * ds.x * (float) (s - 8 * sq);
+                        if constexpr (RS) {
+                            acc[j][mm][r] += (mats.rs_late ? 1.0f : dws[mm][r]) * ds.x * (float) (s - 8 * sq);
+                        } else {
+                            const float dw = __half2float(*reinterpret_cast<const __half *>(&d[mm][u][r]));
+                            acc[j][mm][r] += dw * ds.x * (float) (s - 8 * sq);
+                        }
                     }
                 }
             }
@@ -338,6 +357,11 @@ static __global__ void __launch_bounds__(256) rp_mmv(
 #pragma unroll
             for (int mm = 0; mm < NM; ++mm) {
                 acc[j][mm][r] = warp_reduce_sum<LPR>(acc[j][mm][r]);
+                if constexpr (RS) {
+                    if (mats.rs_late) {
+                        acc[j][mm][r] *= dws[mm][r];
+                    }
+                }
             }
         }
     }
@@ -377,6 +401,13 @@ static __global__ void __launch_bounds__(256) rp_mmv(
     GGML_UNUSED_VARS(mats, idp, xq, xds, ne00);
     NO_DEVICE_CODE;
 #endif
+}
+
+// GGML_CUDA_RP_ROWSCALE_LATE: 0 (default) applies the W4-row scale per term (bit-identical
+// to the per-block path), 1 after the reduction (same speed, not bit-identical)
+static uint32_t rp_rowscale_late() {
+    static const uint32_t v = rp_q4_env("GGML_CUDA_RP_ROWSCALE_LATE", 0) != 0 ? 1u : 0u;
+    return v;
 }
 
 bool ggml_cuda_rp_q4_0_mmv_enabled() {
@@ -550,8 +581,15 @@ static void rp_mmv_launch(const rp_q4_mats & mats, const rp_q4_ids & idp, const 
     constexpr int W = 4;   // waves per workgroup
     const dim3 grid((waves + W - 1) / W, slots, 1);
     const dim3 block(64, W, 1);
+    constexpr bool RS_OK = WT == GGML_TYPE_Q4_0 && !ID;
+    static const bool rs_kernel = rp_q4_env("GGML_CUDA_RP_ROWSCALE_KERNEL", 1) != 0;
+    const bool rs = RS_OK && rs_kernel && mats.n > 0 && mats.rs_mask == (1u << mats.n) - 1;
 #define RP_MMV_CASE(L, UU) \
-    if (lpr == L && u == UU) { rp_mmv<WT, L, R, UU, ID, GLU, NC><<<grid, block, 0, stream>>>(mats, idp, xq, xds, (uint32_t) ne00); return; }
+    if (lpr == L && u == UU) { \
+        if constexpr (RS_OK) { \
+            if (rs) { rp_mmv<WT, L, R, UU, ID, GLU, NC, true><<<grid, block, 0, stream>>>(mats, idp, xq, xds, (uint32_t) ne00); return; } \
+        } \
+        rp_mmv<WT, L, R, UU, ID, GLU, NC><<<grid, block, 0, stream>>>(mats, idp, xq, xds, (uint32_t) ne00); return; }
     if constexpr (GLU != 0) {
         if constexpr (WT == GGML_TYPE_Q8_0) {
             RP_MMV_CASE(64, 4) RP_MMV_CASE(32, 4) RP_MMV_CASE(64, 2) RP_MMV_CASE(32, 2)
@@ -604,8 +642,12 @@ void ggml_cuda_rp_q4_0_mmv_multi(ggml_backend_cuda_context & ctx, const ggml_ten
         mats.ne01[k] = (uint32_t) mms[k]->src[0]->ne[1];
         waves       += (mats.ne01[k] + rows_per_wave - 1) / rows_per_wave;
         mats.wave_end[k] = waves;
+        if (ggml_cuda_repack_is_rowscale(mms[k]->src[0])) {
+            mats.rs_mask |= 1u << k;
+        }
     }
     mats.n = n;
+    mats.rs_late = rp_rowscale_late();
     const rp_q4_ids idp = {};
     const int8_t * xq  = (const int8_t *) xb;
     const half2  * xds = (const half2 *) (xb + ncols * ne00);
@@ -715,6 +757,8 @@ void ggml_cuda_rp_mmv_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * g
     const uint32_t waves = (ne01 + rows_per_wave - 1) / rows_per_wave;
     mats.wave_end[0] = waves;
     mats.n = 2;
+    mats.rs_mask = (ggml_cuda_repack_is_rowscale(gate->src[0]) ? 1u : 0u) | (ggml_cuda_repack_is_rowscale(up->src[0]) ? 2u : 0u);
+    mats.rs_late = rp_rowscale_late();
     const rp_q4_ids idp = {};
     const int8_t * xq  = (const int8_t *) xb;
     const half2  * xds = (const half2 *) (xb + ne00);
