@@ -833,6 +833,16 @@ void ggml_cuda_rp_mmv_glu_id(ggml_backend_cuda_context & ctx, const ggml_tensor 
     } else {
         rp_pick_shape<GGML_TYPE_Q4_0>(ne00, true, lpr, u);
     }
+    // gate+up per expert: 64 lanes per row measured best on Qwen3-30B-A3B (2048-wide rows), tg128 two rounds:
+    // 64 lanes 141.7, 32 lanes 140.0. GGML_CUDA_RP_GLU_ID_LPR=32 restores the shape picker's choice.
+    static const int glu_lpr = rp_q4_env("GGML_CUDA_RP_GLU_ID_LPR", 64);
+    if (glu_lpr == 64 || glu_lpr == 32) {
+        lpr = glu_lpr;
+        const int64_t n_ch = (ne00 / 32) << (wt == GGML_TYPE_Q8_0 ? 1 : 0);
+        while (u > 1 && (int64_t) lpr * (u / 2) >= n_ch) {
+            u /= 2;
+        }
+    }
     if (lpr < 32) {
         lpr = 32;   // GLU instances exist for 64/32 lanes only
     }
