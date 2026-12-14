@@ -2908,6 +2908,60 @@ static int ggml_cuda_try_fuse_rp_q4_multi(ggml_backend_cuda_context * cuda_ctx, 
     return last - i;
 }
 
+// One-token decode: [q RMS_NORM, MUL, ROPE] .. [k RMS_NORM, MUL, ROPE, VIEW, SET_ROWS] .. [v SET_ROWS], with only
+// view/no-op nodes between the groups (the graph reorder puts the k/v mat-vecs ahead of them), as one launch.
+// GGML_CUDA_QKV_ROPE=0 turns it off.
+static int ggml_cuda_try_fuse_rms_norm_mul_rope_qkv(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_QKV_ROPE"); return e == nullptr || atoi(e) != 0; }();
+    if (!on || !cuda_ctx->stream_context().concurrent_events.empty() || cgraph->nodes[i]->op != GGML_OP_RMS_NORM ||
+            !ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE }, {})) {
+        return 0;
+    }
+    const ggml_tensor * q_rms  = cgraph->nodes[i];
+    const ggml_tensor * q_mul  = cgraph->nodes[i + 1];
+    const ggml_tensor * q_rope = cgraph->nodes[i + 2];
+    if (!ggml_cuda_should_fuse_rms_norm_mul_rope(q_rms, q_mul, q_rope)) {
+        return 0;
+    }
+    int j = i + 3;
+    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+        ++j;
+    }
+    if (j + 4 >= cgraph->n_nodes ||
+            !ggml_cuda_can_fuse(cgraph, j, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {})) {
+        return 0;
+    }
+    const ggml_tensor * k_rms  = cgraph->nodes[j];
+    const ggml_tensor * k_mul  = cgraph->nodes[j + 1];
+    const ggml_tensor * k_rope = cgraph->nodes[j + 2];
+    const ggml_tensor * k_set  = cgraph->nodes[j + 4];
+    if (!ggml_cuda_should_fuse_rms_norm_mul_rope(k_rms, k_mul, k_rope) || k_rms->src[0] == q_rope ||
+            k_rms->src[0] == q_mul || k_rms->src[0] == q_rms) {
+        return 0;
+    }
+    int v = j + 5;
+    while (v < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[v])) {
+        ++v;
+    }
+    if (v >= cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * v_set = cgraph->nodes[v];
+    if (v_set->op != GGML_OP_SET_ROWS || v_set->src[0]->op != GGML_OP_VIEW) {
+        return 0;
+    }
+    const ggml_tensor * vsrc = v_set->src[0]->view_src ? v_set->src[0]->view_src : v_set->src[0];
+    for (const ggml_tensor * t : { q_rms, q_mul, q_rope, k_rms, k_mul, k_rope, k_set }) {
+        if (vsrc == t || v_set->src[1] == t) {
+            return 0;
+        }
+    }
+    if (!ggml_cuda_op_rms_norm_mul_rope_qkv(*cuda_ctx, q_rms, q_mul, q_rope, k_rms, k_mul, k_rope, k_set, v_set)) {
+        return 0;
+    }
+    return v - i;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -3412,6 +3466,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (fused_mul_mat_vec) {
         return fused_node_count - 1;
+    }
+
+    if (int n = ggml_cuda_try_fuse_rms_norm_mul_rope_qkv(cuda_ctx, cgraph, i)) {
+        return n;
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {})) {

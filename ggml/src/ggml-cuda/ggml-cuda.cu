@@ -3783,8 +3783,49 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
     }
 }
 
+// Single-token MUL_MATs that read the same src1 (q/k/v of one layer) are moved next to the first of them, so the
+// multi-matrix mat-vec takes them in one launch and the q/k norm-rope groups after them meet with only views in
+// between (one fused launch). A MUL_MAT only moves earlier, and only past nodes it does not read. Runs before
+// allocation, so buffers follow the new order. GGML_CUDA_QKV_REORDER=0 turns it off.
+static void ggml_cuda_graph_group_mul_mats(ggml_cgraph * cgraph) {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_QKV_REORDER"); return e == nullptr || atoi(e) != 0; }();
+    if (!on) {
+        return;
+    }
+    ggml_tensor ** nodes = cgraph->nodes;
+    const int      n     = cgraph->n_nodes;
+    for (int i = 0; i < n; ++i) {
+        const ggml_tensor * n0 = nodes[i];
+        if (n0->op != GGML_OP_MUL_MAT || ggml_nrows(n0->src[1]) != 1) {
+            continue;
+        }
+        int ins = i + 1;
+        for (int j = i + 1; j < n && j <= i + 16 && ins - i <= 2; ++j) {
+            ggml_tensor * t = nodes[j];
+            if (t->op != GGML_OP_MUL_MAT || t->src[1] != n0->src[1]) {
+                continue;
+            }
+            bool dep = false;
+            for (int k = ins; k < j && !dep; ++k) {
+                for (int si = 0; si < GGML_MAX_SRC && !dep; ++si) {
+                    const ggml_tensor * sr = t->src[si];
+                    dep = sr != nullptr && (sr == nodes[k] || sr->view_src == nodes[k]);
+                }
+            }
+            if (dep) {
+                continue;
+            }
+            memmove(&nodes[ins + 1], &nodes[ins], (size_t) (j - ins) * sizeof(ggml_tensor *));
+            nodes[ins++] = t;
+        }
+        i = ins - 1;
+    }
+}
+
 static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+
+    ggml_cuda_graph_group_mul_mats(cgraph);
 
     if (!ggml_cuda_fusion_disabled()) {
         // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.
