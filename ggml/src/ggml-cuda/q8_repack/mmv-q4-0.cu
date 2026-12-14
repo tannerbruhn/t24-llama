@@ -974,7 +974,14 @@ void ggml_cuda_rp_mmv_down_red(ggml_backend_cuda_context & ctx, const ggml_tenso
     char * xb = rp_quantize_src1(ctx, src1, ne00, n_used, xown);
     int lpr, u;
     rp_pick_shape<GGML_TYPE_Q4_0>(ne00, true, lpr, u);
-    constexpr int R = 2;
+    // geometry: GGML_CUDA_RP_DOWN_RED_LPR (lanes per row) and _R (rows per lane group). Qwen3-30B-A3B (down 768 -> 2048)
+    // tg128, two rounds: 32x2 138.6, 32x4 136.4, 16x2 141.6, 16x4 135.4, 8x2 140.1, 8x4 137.1, 64x1 130.7
+    static const int lpr_env = rp_q4_env("GGML_CUDA_RP_DOWN_RED_LPR", 16);
+    static const int r_env   = rp_q4_env("GGML_CUDA_RP_DOWN_RED_R", 2);
+    if (lpr_env == 8 || lpr_env == 16 || lpr_env == 32 || lpr_env == 64) {
+        lpr = lpr_env;
+    }
+    const int R = r_env == 4 ? 4 : r_env == 1 ? 1 : 2;
     const int rows_per_wg = (64 / lpr) * R;
     const dim3 grid((unsigned) ((ne01 + rows_per_wg - 1) / rows_per_wg), 1, 1);
     const dim3 block(64, (unsigned) n_used, 1);
@@ -987,12 +994,16 @@ void ggml_cuda_rp_mmv_down_red(ggml_backend_cuda_context & ctx, const ggml_tenso
     const float   * rs = residual ? (const float *) residual->data : nullptr;
     float         * o  = (float *) dst->data;
     cudaStream_t stream = ctx.stream();
+#define RP_DR(L, RR) rp_mmv_down_red<L, RR><<<grid, block, 0, stream>>>(w, es, id, wt, xq, xd, rs, o, (uint32_t) ne00, (uint32_t) ne01)
+#define RP_DR_L(L) if (R == 1) RP_DR(L, 1); else if (R == 4) RP_DR(L, 4); else RP_DR(L, 2);
     switch (lpr) {
-        case 64: rp_mmv_down_red<64, R><<<grid, block, 0, stream>>>(w, es, id, wt, xq, xd, rs, o, (uint32_t) ne00, (uint32_t) ne01); break;
-        case 32: rp_mmv_down_red<32, R><<<grid, block, 0, stream>>>(w, es, id, wt, xq, xd, rs, o, (uint32_t) ne00, (uint32_t) ne01); break;
-        case 16: rp_mmv_down_red<16, R><<<grid, block, 0, stream>>>(w, es, id, wt, xq, xd, rs, o, (uint32_t) ne00, (uint32_t) ne01); break;
-        default: rp_mmv_down_red< 8, R><<<grid, block, 0, stream>>>(w, es, id, wt, xq, xd, rs, o, (uint32_t) ne00, (uint32_t) ne01); break;
+        case 64: RP_DR_L(64) break;
+        case 32: RP_DR_L(32) break;
+        case 16: RP_DR_L(16) break;
+        default: RP_DR_L(8)  break;
     }
+#undef RP_DR_L
+#undef RP_DR
     CUDA_CHECK(cudaGetLastError());
 }
 
