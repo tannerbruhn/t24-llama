@@ -533,7 +533,10 @@ static char * rp_quantize_src1(ggml_backend_cuda_context & ctx, const ggml_tenso
     bool   hit = false;
     if (use_cache && c.buf != nullptr && xbytes <= c.cap) {
         const uint64_t gen = ggml_cuda_mmvq_q8_cache_gen(ctx.device);
-        hit = c.t == src1 && c.data == src1->data && c.ne0 == ne00 && c.ne1 == ncols && c.gen == gen;
+        // a reshape of the cached tensor (MoE experts read the norm output through ggml_reshape_3d) is the same bytes
+        static const bool view_ok = rp_q4_env("GGML_CUDA_RP_XCACHE_VIEW", 1) != 0;
+        const bool same = c.t == src1 || (view_ok && src1->view_src == c.t && ggml_is_contiguous(src1));
+        hit = same && c.data == src1->data && c.ne0 == ne00 && c.ne1 == ncols && c.gen == gen;
         c.t = src1; c.data = src1->data; c.ne0 = ne00; c.ne1 = ncols; c.gen = gen;
         xb = c.buf;
     } else {
