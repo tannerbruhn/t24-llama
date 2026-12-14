@@ -1563,13 +1563,26 @@ void launch_fattn(
     } else {
         // parallel_blocks must not be larger than what the tensor size allows:
         parallel_blocks = std::min(parallel_blocks, ntiles_KV);
+        int pb_cap = ntiles_KV;
+#if defined(GGML_USE_HIP)
+        // GCN prefill: with a large ubatch the Q tiles alone fill the GPU, and every KV
+        // split > 1 costs a combine pass plus a partial-result round trip. One split from
+        // GGML_CUDA_FA_PB1_MIN query rows (default 256; 0 = off). Decode keeps the split.
+        // gfx906 pp2048 ub 2048: Qwen3-30B-A3B +4.3%, Qwen3-8B +1.9%, 27B hybrid flat.
+        // Same distance from -fa off as the split path (mean KLD 0.0024 vs 0.0028).
+        static const int fa_pb1_min = [] { const char * e = getenv("GGML_CUDA_FA_PB1_MIN"); return e ? atoi(e) : 256; }();
+        if (GGML_CUDA_CC_IS_GCN(cc) && fa_pb1_min > 0 && Q->ne[1] >= fa_pb1_min) {
+            pb_cap          = 1;
+            parallel_blocks = 1;
+        }
+#endif
 
         // If ntiles_total % blocks_per_wave != 0 then some efficiency is lost due to tail effects.
         // Test whether parallel_blocks can be set to a higher value for better efficiency.
         const int blocks_per_wave = nsm * max_blocks_per_sm;
         int nwaves_best = 0;
         int efficiency_percent_best = 0;
-        for (int parallel_blocks_test = parallel_blocks; parallel_blocks_test <= ntiles_KV; ++parallel_blocks_test) {
+        for (int parallel_blocks_test = parallel_blocks; parallel_blocks_test <= pb_cap; ++parallel_blocks_test) {
             const int nblocks_total = ntiles_dst * parallel_blocks_test;
             const int nwaves = (nblocks_total + blocks_per_wave - 1) / blocks_per_wave;
             const int efficiency_percent = 100 * nblocks_total / (nwaves*blocks_per_wave);
