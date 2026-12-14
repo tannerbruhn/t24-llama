@@ -35,5 +35,9 @@ void ggml_cuda_rp_mmv_down_red(ggml_backend_cuda_context & ctx, const ggml_tenso
 // SwiGLU (split, one row, f32) that also writes the activation planes for the next repacked mat-vec; false = not done
 bool ggml_cuda_rp_swiglu_q_enabled();
 bool ggml_cuda_rp_swiglu_q(ggml_backend_cuda_context & ctx, ggml_tensor * glu);
+// small f32 weight (<= 1024 rows) times one f32 column, one workgroup per row
+bool ggml_cuda_rp_f32_mmv_small_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
+void ggml_cuda_rp_f32_mmv_small(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        ggml_tensor * dst);
 // claim the activation cache for t (planes written by the caller); nullptr if unavailable
 char * ggml_cuda_rp_xcache_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * t, int64_t ne00);

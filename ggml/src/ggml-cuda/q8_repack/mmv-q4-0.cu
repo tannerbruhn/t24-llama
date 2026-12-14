@@ -1057,3 +1057,46 @@ bool ggml_cuda_rp_swiglu_q(ggml_backend_cuda_context & ctx, ggml_tensor * glu) {
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
+
+// Small f32 weight times one f32 column (MoE router, gated-delta-net alpha/beta: a few dozen to a few hundred rows of
+// 2-5k). One 256-lane workgroup per row, every lane with its float4 loads in flight at once; the generic mat-vec gives
+// such a matrix too few workgroups and measured 8-12 us per call on gfx906.
+static __global__ void __launch_bounds__(256) rp_f32_mmv_small(const float * __restrict__ w, const float * __restrict__ x,
+        float * __restrict__ dst, const int ne00) {
+    const int row = blockIdx.x;
+    const float4 * w4 = reinterpret_cast<const float4 *>(w + (size_t) row * ne00);
+    const float4 * x4 = reinterpret_cast<const float4 *>(x);
+    const int k4 = ne00 / 4;
+    float acc = 0.0f;
+#pragma unroll 8
+    for (int i = threadIdx.x; i < k4; i += 256) {
+        const float4 a = w4[i];
+        const float4 b = x4[i];
+        acc += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    }
+    acc = warp_reduce_sum<64>(acc);
+    __shared__ float part[4];
+    if (threadIdx.x % 64 == 0) {
+        part[threadIdx.x / 64] = acc;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        dst[row] = (part[0] + part[1]) + (part[2] + part[3]);
+    }
+}
+
+bool ggml_cuda_rp_f32_mmv_small_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    static const bool on = rp_q4_env("GGML_CUDA_RP_F32_MMV", 1) != 0;
+    return on && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+           ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+           src0->ne[2] == 1 && src0->ne[3] == 1 && ggml_nrows(src1) == 1 &&
+           src0->ne[0] % 4 == 0 && src0->ne[0] >= 1024 && src0->ne[0] <= 16384 && src0->ne[1] <= 1024 &&
+           ((uintptr_t) src0->data % 16) == 0 && ((uintptr_t) src1->data % 16) == 0;
+}
+
+void ggml_cuda_rp_f32_mmv_small(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        ggml_tensor * dst) {
+    rp_f32_mmv_small<<<(unsigned) src0->ne[1], 256, 0, ctx.stream()>>>((const float *) src0->data,
+        (const float *) src1->data, (float *) dst->data, (int) src0->ne[0]);
+    CUDA_CHECK(cudaGetLastError());
+}
