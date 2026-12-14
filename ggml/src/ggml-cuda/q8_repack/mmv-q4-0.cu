@@ -964,6 +964,99 @@ static __global__ void __launch_bounds__(512) rp_mmv_down_red(
 #endif
 }
 
+// Variant 2: each wave takes its rows for every used expert (the expert loop is inside the wave, all experts' loads
+// issued together), so there is no LDS exchange or barrier; 4 waves per workgroup. Same per-expert sums in the same
+// order as rp_mmv_down_red, so the result is bit-identical.
+template <int LPR, int R>
+static __global__ void __launch_bounds__(256) rp_mmv_down_red2(
+        const uint8_t * __restrict__ w0, const size_t expert_stride, const int32_t * __restrict__ ids,
+        const float * __restrict__ weights, const int8_t * __restrict__ xq, const half2 * __restrict__ xds,
+        const float * __restrict__ residual, float * __restrict__ dst, const uint32_t ne00, const uint32_t ne01,
+        const int n_used) {
+#if defined(GGML_USE_HIP) && defined(__gfx906__)
+    constexpr int G = 64 / LPR;
+    const uint32_t li   = threadIdx.x % LPR;
+    const uint32_t grp  = threadIdx.x / LPR;
+    const uint32_t row0 = ((blockIdx.x * blockDim.y + threadIdx.y) * G + grp) * R;
+    const typename rp_traits<GGML_TYPE_Q4_0>::geom g(ne00, ne01);
+    size_t rq[R];
+    size_t rd[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const uint32_t row = min(row0 + r, ne01 - 1);
+        rq[r] = (size_t) row * g.rs_u4;
+        rd[r] = (size_t) row * g.n_sub;
+    }
+    float acc[8][R];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            acc[k][r] = 0.0f;
+        }
+    }
+    for (uint32_t c = li; c < g.n_sub; c += LPR) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            if (k < n_used) {
+                const uint8_t  * wb  = w0 + (size_t) ids[k] * expert_stride;
+                const uint4    * qsp = reinterpret_cast<const uint4 *>(wb);
+                const uint16_t * dp  = reinterpret_cast<const uint16_t *>(wb + g.dplane_off);
+                const uint4    * x4  = reinterpret_cast<const uint4 *>(xq + (size_t) k * ne00);
+                const uint4  x0  = x4[2 * c];
+                const uint4  x1  = x4[2 * c + 1];
+                const half2  dsh = xds[(size_t) k * (ne00 / 32) + c];
+                const float  dx  = __low2float(dsh);
+                const int    sq  = (int) *(reinterpret_cast<const int16_t *>(&dsh) + 1);
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const uint4    q = qsp[rq[r] + c];
+                    const uint16_t d = dp[rd[r] + c];
+                    const uint32_t mk = 0x0F0F0F0Fu;
+                    int s = 0;
+                    s = ggml_cuda_dp4a((int) (q.x & mk),        (int) x0.x, s);
+                    s = ggml_cuda_dp4a((int) (q.y & mk),        (int) x0.y, s);
+                    s = ggml_cuda_dp4a((int) (q.z & mk),        (int) x0.z, s);
+                    s = ggml_cuda_dp4a((int) (q.w & mk),        (int) x0.w, s);
+                    s = ggml_cuda_dp4a((int) ((q.x >> 4) & mk), (int) x1.x, s);
+                    s = ggml_cuda_dp4a((int) ((q.y >> 4) & mk), (int) x1.y, s);
+                    s = ggml_cuda_dp4a((int) ((q.z >> 4) & mk), (int) x1.z, s);
+                    s = ggml_cuda_dp4a((int) ((q.w >> 4) & mk), (int) x1.w, s);
+                    const float dw = __half2float(*reinterpret_cast<const __half *>(&d));
+                    acc[k][r] += dw * dx * (float) (s - 8 * sq);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            acc[k][r] = warp_reduce_sum<LPR>(acc[k][r]);
+        }
+    }
+    if (li == 0) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint32_t row = row0 + r;
+            if (row < ne01) {
+                float sum = (acc[0][r] * 1.0f) * weights[0];
+#pragma unroll
+                for (int k = 1; k < 8; ++k) {
+                    if (k < n_used) {
+                        sum += (acc[k][r] * 1.0f) * weights[k];
+                    }
+                }
+                dst[row] = residual != nullptr ? sum + residual[row] : sum;
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(w0, expert_stride, ids, weights, xq, xds, residual, dst, ne00, ne01, n_used);
+    NO_DEVICE_CODE;
+#endif
+}
+
 bool ggml_cuda_rp_down_red_enabled() {
     static const bool on = rp_q4_env("GGML_CUDA_RP_DOWN_RED", 1) != 0;
     return on;
@@ -986,7 +1079,11 @@ void ggml_cuda_rp_mmv_down_red(ggml_backend_cuda_context & ctx, const ggml_tenso
     rp_pick_shape<GGML_TYPE_Q4_0>(ne00, true, lpr, u);
     // geometry: GGML_CUDA_RP_DOWN_RED_LPR (lanes per row) and _R (rows per lane group). Qwen3-30B-A3B (down 768 -> 2048)
     // tg128, two rounds: 32x2 138.6, 32x4 136.4, 16x2 141.6, 16x4 135.4, 8x2 140.1, 8x4 137.1, 64x1 130.7
-    static const int lpr_env = rp_q4_env("GGML_CUDA_RP_DOWN_RED_LPR", 16);
+    // GGML_CUDA_RP_DOWN_RED_V: 2 (default) = rp_mmv_down_red2 at 32x2, 1 = rp_mmv_down_red at 16x2. Variant 2, Qwen3-30B-A3B
+    // tg128 (two rounds): 32x2 171.0/168.8, 32x1 169.2/169.0, 16x1 168.3/168.3, 32x4 167.2/167.7, v1 167.3/165.9;
+    // 8 and 64 lanes and 16x2 / 16x4 lower (154-165).
+    static const int ver = rp_q4_env("GGML_CUDA_RP_DOWN_RED_V", 2);
+    static const int lpr_env = rp_q4_env("GGML_CUDA_RP_DOWN_RED_LPR", ver == 2 ? 32 : 16);
     static const int r_env   = rp_q4_env("GGML_CUDA_RP_DOWN_RED_R", 2);
     if (lpr_env == 8 || lpr_env == 16 || lpr_env == 32 || lpr_env == 64) {
         lpr = lpr_env;
@@ -1004,6 +1101,22 @@ void ggml_cuda_rp_mmv_down_red(ggml_backend_cuda_context & ctx, const ggml_tenso
     const float   * rs = residual ? (const float *) residual->data : nullptr;
     float         * o  = (float *) dst->data;
     cudaStream_t stream = ctx.stream();
+    if (ver == 2) {
+        const dim3 grid2((unsigned) ((ne01 + 4 * rows_per_wg - 1) / (4 * rows_per_wg)), 1, 1);
+        const dim3 block2(64, 4, 1);
+#define RP_DR2(L, RR) rp_mmv_down_red2<L, RR><<<grid2, block2, 0, stream>>>(w, es, id, wt, xq, xd, rs, o, (uint32_t) ne00, (uint32_t) ne01, (int) n_used)
+#define RP_DR2_L(L) if (R == 1) RP_DR2(L, 1); else if (R == 4) RP_DR2(L, 4); else RP_DR2(L, 2);
+        switch (lpr) {
+            case 64: RP_DR2_L(64) break;
+            case 32: RP_DR2_L(32) break;
+            case 16: RP_DR2_L(16) break;
+            default: RP_DR2_L(8)  break;
+        }
+#undef RP_DR2_L
+#undef RP_DR2
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
 #define RP_DR(L, RR) rp_mmv_down_red<L, RR><<<grid, block, 0, stream>>>(w, es, id, wt, xq, xd, rs, o, (uint32_t) ne00, (uint32_t) ne01)
 #define RP_DR_L(L) if (R == 1) RP_DR(L, 1); else if (R == 4) RP_DR(L, 4); else RP_DR(L, 2);
     switch (lpr) {
