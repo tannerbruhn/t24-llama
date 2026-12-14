@@ -2,6 +2,7 @@
 #include "ggml.h"
 #include "topk-moe.cuh"
 
+#include <climits>
 #include <cmath>
 #include <initializer_list>
 
@@ -152,6 +153,30 @@ static __device__ constexpr int calc_experts_per_thread(int n_experts, int warp_
 
     It is intended as fusion of softmax->top-k->get_rows pipeline for MoE models
 */
+
+#if defined(GGML_USE_HIP) && defined(__gfx906__)
+// Wave-wide max / min over 64 lanes with DPP: rows of 16 first, then row_bcast into rows 1,3 and 2,3 (masked rows keep
+// their value), lane 63 holds the result. Exact: max and min do not round.
+static __device__ __forceinline__ float topk_dpp_wave_max(float x) {
+    x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032>(x));
+    x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_2301>(x));
+    x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_HALF_MIRROR>(x));
+    x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_ROR_8>(x));
+    x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_15, 0xa>(x));
+    x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_31, 0xc>(x));
+    return __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, x), 63));
+}
+static __device__ __forceinline__ int topk_dpp_wave_min(int x) {
+    x = min(x, ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032>(x));
+    x = min(x, ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_2301>(x));
+    x = min(x, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_HALF_MIRROR>(x));
+    x = min(x, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_ROR_8>(x));
+    x = min(x, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_15, 0xa>(x));
+    x = min(x, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_31, 0xc>(x));
+    return __builtin_amdgcn_readlane(x, 63);
+}
+#endif
+
 template <int n_experts, bool has_bias>
 __launch_bounds__(TOPK_MOE_ROWS_PER_BLOCK * ggml_cuda_get_physical_warp_size(), 1)
 __global__ void topk_moe_cuda(const float *         logits,
@@ -306,6 +331,17 @@ __global__ void topk_moe_cuda(const float *         logits,
                 }
             }
 
+#if defined(GGML_USE_HIP) && defined(__gfx906__)
+            if constexpr (warp_size == 64) {
+                // gfx906 branch: the same argmax (largest value, lowest expert on ties) with DPP row ops instead of
+                // twelve LDS shuffles per round: a wave max, then the lowest expert among lanes holding that max
+                const float gmax = topk_dpp_wave_max(max_val);
+                const int   gexp = topk_dpp_wave_min(max_val == gmax ? max_expert : INT_MAX);
+                max_val    = gmax;
+                max_expert = gexp;
+            } else
+#endif
+            {
 #pragma unroll
             for (int mask = warp_size / 2; mask > 0; mask /= 2) {
                 const float val    = ggml_cuda_shfl_xor(max_val, mask, warp_size);
@@ -314,6 +350,7 @@ __global__ void topk_moe_cuda(const float *         logits,
                     max_val    = val;
                     max_expert = expert;
                 }
+            }
             }
 
             if ((max_expert & (warp_size - 1)) == threadIdx.x) {
