@@ -265,6 +265,7 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
     // with the expert count. gfx906, 128 experts top-8, pp2048: 64-wide is -7% at
     // 8192 assignments, +1.6% at 16384. GGML_CUDA_RP_ID_TILE=32|64 forces one.
     static const int rp_id_tile = [] { const char * e = getenv("GGML_CUDA_RP_ID_TILE"); return e ? atoi(e) : 0; }();
+    static const bool rp_id_split = [] { const char * e = getenv("GGML_CUDA_RP_ID_SPLIT"); return e ? atoi(e) != 0 : true; }();
     const bool use_w32 = rp_id_tile == 32 ? true : rp_id_tile == 64 ? false : n_assign < BN_ID * ne02;
 
     switch (wtype) {
@@ -349,7 +350,10 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
         } break;
         case GGML_TYPE_Q4_0: {
             const bool is_mx = true;
-            if (use_w32) {
+            // Split by default (pp2048 30B-A3B: +2% ub 512, +6% ub 1024, +7% ub 2048);
+            // GGML_CUDA_RP_ID_TILE=32|64 forces one kernel, GGML_CUDA_RP_ID_SPLIT=0 restores auto.
+            const bool q4_split = rp_id_split && rp_id_tile == 0;
+            if (use_w32 && !q4_split) {
                 const int64_t max_tiles_w32 = n_assign / BN_W32 + ne02;
                 ggml_cuda_pool_alloc<int32_t>          tile_off_w32 (ctx.pool(), ne02 + 1);
                 ggml_cuda_pool_alloc<repack_tile_meta> tile_meta_w32(ctx.pool(), max_tiles_w32);
@@ -366,6 +370,30 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
                     ids_src1.get(), ids_dst.get(), expert_bounds.get(), tile_off_w32.get(), tile_meta_w32.get(),
                     (uint32_t) ne02, expert_stride, dst_s1);
                 }
+            } else if (q4_split) {
+                // Full 128-wide tiles on the 64-wide kernel, each expert's remainder
+                // (< BN_ID columns) on the 32-wide one: the empty columns per expert
+                // drop from up to BN_ID-1 to under BN_W32. Disjoint outputs.
+                const int64_t max_full = n_assign / BN_ID;
+                const int64_t max_tail = ne02 * (BN_ID / BN_W32);
+                ggml_cuda_pool_alloc<int32_t>          off_f (ctx.pool(), ne02 + 1);
+                ggml_cuda_pool_alloc<repack_tile_meta> meta_f(ctx.pool(), max_full > 0 ? max_full : 1);
+                ggml_cuda_pool_alloc<int32_t>          off_t (ctx.pool(), ne02 + 1);
+                ggml_cuda_pool_alloc<repack_tile_meta> meta_t(ctx.pool(), max_tail);
+                if (max_full > 0) {
+                    repack_tile_off<BN_ID, -BN_ID><<<1, 256, 0, stream>>>(expert_bounds.get(), off_f.get(), meta_f.get(), ne02);
+                    const dim3 grid_f((ne01 + MMQ_RP_Q8_BM - 1) / MMQ_RP_Q8_BM, max_full, 1);
+                    mmq_gemm_repacked<true, MMQ_RP_Q8_TN, MMQ_RP_Q8_NROW_LANES, GGML_TYPE_Q4_0><<<grid_f, dim3(64, MMQ_RP_Q8_NROW_LANES), 0, stream>>>(
+                        w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, (uint32_t) n_cols,
+                        ids_src1.get(), ids_dst.get(), expert_bounds.get(), off_f.get(), meta_f.get(),
+                        (uint32_t) ne02, expert_stride, dst_s1);
+                }
+                repack_tile_off<BN_W32, BN_ID><<<1, 256, 0, stream>>>(expert_bounds.get(), off_t.get(), meta_t.get(), ne02);
+                const dim3 grid_t((ne01 + MMQ_RP_Q8_BM - 1) / MMQ_RP_Q8_BM, max_tail, 1);
+                mmq_gemm_repacked_w32<true, 1, MMQ_RP_Q8_NROW_LANES * 2, GGML_TYPE_Q4_0><<<grid_t, dim3(32, MMQ_RP_Q8_NROW_LANES * 2), 0, stream>>>(
+                    w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, (uint32_t) n_cols,
+                    ids_src1.get(), ids_dst.get(), expert_bounds.get(), off_t.get(), meta_t.get(),
+                    (uint32_t) ne02, expert_stride, dst_s1);
             } else {
                 const int64_t max_tiles = n_assign / BN_ID + ne02;
                 ggml_cuda_pool_alloc<int32_t>           tile_off (ctx.pool(), ne02 + 1);

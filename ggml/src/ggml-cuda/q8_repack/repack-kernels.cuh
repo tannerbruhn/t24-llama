@@ -14,7 +14,11 @@ struct repack_tile_meta {
     uint32_t a_base;
 };
 
-template <int BN>
+// SPLIT == 0: every column of every expert, in BN-wide tiles (the last one partial).
+// SPLIT  > 0: the expert's columns past its last full SPLIT-wide tile only, in BN-wide
+//             tiles. SPLIT < 0: full (-SPLIT)-wide tiles only, BN must equal -SPLIT.
+// The full and tail launches together cover each expert once.
+template <int BN, int SPLIT = 0>
 static __global__ void repack_tile_off(
         const int32_t * __restrict__ expert_bounds, int32_t * __restrict__ tile_off,
         repack_tile_meta * __restrict__ tile_meta, const int n_expert) {
@@ -37,8 +41,11 @@ static __global__ void repack_tile_off(
     for (int e0 = 0; e0 < n_expert; e0 += NTHR) {
         const int e   = e0 + tid;
         const int b0  = e < n_expert ? expert_bounds[e] : 0;
-        const int cnt = e < n_expert ? (expert_bounds[e + 1] - b0) : 0;
-        const int nt  = (cnt + BN - 1) / BN;
+        const int cnt_all = e < n_expert ? (expert_bounds[e + 1] - b0) : 0;
+        static_assert(SPLIT >= 0 || -SPLIT == BN, "full-tile pass must use its own width");
+        const int skip = SPLIT > 0 ? (cnt_all / SPLIT) * SPLIT : 0;
+        const int cnt  = cnt_all - skip;
+        const int nt   = SPLIT < 0 ? cnt / BN : (cnt + BN - 1) / BN;
 
         // Inclusive scan within 64-lane wave.
         int x = nt;
@@ -64,7 +71,7 @@ static __global__ void repack_tile_off(
             tile_off[e + 1] = incl;
             for (int t = 0; t < nt; t++) {
                 tile_meta[excl + t].expert = (uint32_t) e;
-                tile_meta[excl + t].a_base = (uint32_t) b0 + (uint32_t) t * BN;
+                tile_meta[excl + t].a_base = (uint32_t) (b0 + skip) + (uint32_t) t * BN;
             }
         }
         __syncthreads();
