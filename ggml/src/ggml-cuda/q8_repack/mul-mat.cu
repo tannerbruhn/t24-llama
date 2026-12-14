@@ -179,6 +179,11 @@ void ggml_cuda_mul_mat_repacked(ggml_backend_cuda_context & ctx,
         return;
     }
 
+    // W4-row file: integer GEMM over the whole row (opt-in, see w4row-gemm.cu).
+    if (ggml_cuda_w4row_gemm(ctx, src0, w, src1, dst)) {
+        return;
+    }
+
     // Multi-token: grouped MMQ Q8_1 layout for the tiled GEMM.
     const uint64_t n_groups   = (uint64_t) ne10_padded / (4 * QK8_1);
 

@@ -1,0 +1,388 @@
+// W4-row integer GEMM for gfx906 prefill.
+//
+// A W4-row file (rotated GPTQ weights, one scale per row, stored in the Q4_0 container) needs no per-32 float
+// rescale: with one scale per activation token as well, y[t][n] = d_n * s_t * sum_k q_w * q_a and the int32 sum
+// runs over the whole row. Activations are quantized per token to int8 (A8) or, opt-in, int4 (A4, v_dot8).
+//
+// Layouts:
+//   weights : the repacked Q4_0 nibble plane, one row per lane (row n reads its own 16-byte sub-blocks in order);
+//             byte m of a sub-block holds element m (low nibble) and m + 16 (high nibble), unsigned with offset 8
+//   A8      : dwords [(tile * K/4 + kw) * TJ + j], natural element order, token t = tile * TJ + j
+//   A4      : dwords [(tile * K/8 + kw) * TJ + j]; dword kw = 4 * sb + x packs elements 32 sb + 4 x + i (nibble 2 i)
+//             and 32 sb + 16 + 4 x + i (nibble 2 i + 1), i = 0..3: the same nibble order as weight dword x of
+//             sub-block sb, so a weight dword XOR 0x88888888 (q - 8 as signed nibbles) feeds v_dot8 directly
+//   as      : per-token float scale
+// Activations are wave-uniform (scalar loads); each lane accumulates RI rows x TJ tokens in registers.
+//
+// Env: GGML_CUDA_W4ROW_GEMM (default 1) runs W4-row tensors through the A8 path; 0 = the per-32 MMQ path.
+// GGML_CUDA_A4 (opt-in, costs quality): 1 = A4 on the FFN gate/up projections, 2 = A4 on everything but ffn_down.
+// GGML_CUDA_A4_KEEP overrides which tensors stay A8: a comma list of name substrings (level 1 default
+// "ffn_down,attn_", level 2 "ffn_down"; empty = none). GGML_CUDA_A4_CLIP (default 0.7) scales the per-token A4 range: s = clip * max|x| / 7.
+// GGML_CUDA_W4ROW_MIN_TOK (default 32): smaller batches keep the old path. GGML_CUDA_W4ROW_TILE: see the dispatch.
+#include "repack.cuh"
+#include "repack-common.cuh"
+
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <map>
+#include <string>
+#include <vector>
+
+struct w4row_cfg {
+    int   gemm;
+    int   a4;
+    std::vector<std::string> a8_keep;
+    float clip;
+    int   min_tok;
+};
+
+static const w4row_cfg & w4row_get() {
+    static const w4row_cfg c = [] {
+        auto ei = [](const char * n, int d) { const char * e = getenv(n); return e ? atoi(e) : d; };
+        auto ef = [](const char * n, float d) { const char * e = getenv(n); return e ? (float) atof(e) : d; };
+        w4row_cfg r;
+        r.a4      = ei("GGML_CUDA_A4", 0);
+        r.gemm    = ei("GGML_CUDA_W4ROW_GEMM", 1) || r.a4;
+        {
+            const char * e = getenv("GGML_CUDA_A4_KEEP");
+            std::string v = e ? e : (r.a4 >= 2 ? "ffn_down" : "ffn_down,attn_");
+            size_t p = 0;
+            while (p <= v.size()) {
+                const size_t q = v.find(',', p);
+                const std::string tok = v.substr(p, q == std::string::npos ? std::string::npos : q - p);
+                if (!tok.empty()) {
+                    r.a8_keep.push_back(tok);
+                }
+                if (q == std::string::npos) {
+                    break;
+                }
+                p = q + 1;
+            }
+        }
+        r.clip    = ef("GGML_CUDA_A4_CLIP", 0.7f);
+        r.min_tok = ei("GGML_CUDA_W4ROW_MIN_TOK", 32);
+        return r;
+    }();
+    return c;
+}
+
+// One 256-thread block per token column (padded tokens get zeros).
+template <int BITS, int TJQ>
+static __global__ void __launch_bounds__(256) w4row_quant(const float * __restrict__ x, const int64_t s1,
+        const int K, const int T, uint32_t * __restrict__ A, float * __restrict__ as, const float clip) {
+    constexpr int EPD  = BITS == 8 ? 4 : 8;
+    constexpr int QMAX = BITS == 8 ? 127 : 7;
+    const int t    = blockIdx.x;
+    const int tile = t / TJQ;
+    const int j    = t % TJQ;
+    const int KW   = K / EPD;
+    uint32_t * __restrict__ ab = A + (size_t) tile * KW * TJQ + j;
+    if (t >= T) {
+        for (int kw = threadIdx.x; kw < KW; kw += 256) {
+            ab[(size_t) kw * TJQ] = 0;
+        }
+        if (threadIdx.x == 0) {
+            as[t] = 0.0f;
+        }
+        return;
+    }
+    const float * __restrict__ xr = x + (size_t) t * s1;
+
+    float m = 0.0f;
+    for (int k = threadIdx.x; k < K; k += 256) {
+        m = fmaxf(m, fabsf(xr[k]));
+    }
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1) {
+        m = fmaxf(m, __shfl_xor(m, o, 64));
+    }
+    __shared__ float sm[4];
+    if ((threadIdx.x & 63) == 0) {
+        sm[threadIdx.x >> 6] = m;
+    }
+    __syncthreads();
+    m = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
+
+    const float s = m * clip / QMAX;
+    if (threadIdx.x == 0) {
+        as[t] = s;
+    }
+    auto q = [&](const float v) -> int {
+        return s > 0.0f ? (int) fminf(fmaxf(rintf(v / s), (float) (-QMAX - 1)), (float) QMAX) : 0;
+    };
+    for (int kw = threadIdx.x; kw < KW; kw += 256) {
+        uint32_t d = 0;
+        if (BITS == 8) {
+            const float4 v = reinterpret_cast<const float4 *>(xr)[kw];
+            d = (uint32_t) (q(v.x) & 0xFF) | ((uint32_t) (q(v.y) & 0xFF) << 8) |
+                ((uint32_t) (q(v.z) & 0xFF) << 16) | ((uint32_t) (q(v.w) & 0xFF) << 24);
+        } else {
+            const int sb = kw >> 2;
+            const int xx = kw & 3;
+            const float4 lo = reinterpret_cast<const float4 *>(xr + 32 * sb + 4 * xx)[0];
+            const float4 hi = reinterpret_cast<const float4 *>(xr + 32 * sb + 16 + 4 * xx)[0];
+            d = (uint32_t) (q(lo.x) & 0xF)         | ((uint32_t) (q(hi.x) & 0xF) << 4)  |
+                ((uint32_t) (q(lo.y) & 0xF) << 8)  | ((uint32_t) (q(hi.y) & 0xF) << 12) |
+                ((uint32_t) (q(lo.z) & 0xF) << 16) | ((uint32_t) (q(hi.z) & 0xF) << 20) |
+                ((uint32_t) (q(lo.w) & 0xF) << 24) | ((uint32_t) (q(hi.w) & 0xF) << 28);
+        }
+        ab[(size_t) kw * TJQ] = d;
+    }
+}
+
+static __device__ __forceinline__ uint32_t w4r_comp(const uint4 & v, const int i) {
+    return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w;
+}
+
+// Grid: x = token tiles (fastest, so co-resident waves share weight rows in L2), y = row blocks of RI * 64.
+template <int BITS, int RI, int TJ, bool IL>
+static __global__ void __launch_bounds__(64) w4row_gemm_k(const uint8_t * __restrict__ w, const uint4 * __restrict__ wil,
+        const uint32_t * __restrict__ A, const float * __restrict__ as, float * __restrict__ y,
+        const uint32_t ne0, const uint32_t ne1, const uint32_t T, const uint32_t dst_s1) {
+#if defined(GGML_USE_HIP) && defined(__gfx906__)
+    constexpr int DPS = BITS == 8 ? 8 : 4;   // activation dwords per 32-element sub-block and token
+    const uint32_t lane = threadIdx.x;
+    const uint32_t tile = blockIdx.x;
+    const uint32_t rblk = blockIdx.y;
+    const typename rp_traits<GGML_TYPE_Q4_0>::geom g(ne0, ne1);
+    const uint32_t n_sub = g.n_sub;
+    const uint32_t * __restrict__ ab = A + (size_t) tile * n_sub * DPS * TJ;
+
+    // IL: interleaved copy [((rblk * n_sub + sb) * RI + r) * 64 + lane], one coalesced 1 KiB load per row group
+    const uint4 * __restrict__ qp[RI];
+    const uint4 * __restrict__ ilb = wil + (size_t) rblk * n_sub * RI * 64 + lane;
+#pragma unroll
+    for (int r = 0; r < RI; ++r) {
+        const uint32_t row  = (rblk * RI + r) * 64 + lane;
+        const uint32_t wrow = row < ne1 ? row : ne1 - 1;
+        qp[r] = reinterpret_cast<const uint4 *>(w) + (size_t) wrow * g.rs_u4;
+    }
+    auto ldw = [&](const int r, const uint32_t sb) -> uint4 {
+        return IL ? ilb[((size_t) sb * RI + r) * 64] : qp[r][sb];
+    };
+
+    int acc[RI][TJ];
+#pragma unroll
+    for (int r = 0; r < RI; ++r) {
+#pragma unroll
+        for (int j = 0; j < TJ; ++j) {
+            acc[r][j] = 0;
+        }
+    }
+
+    uint4 wn[RI];
+#pragma unroll
+    for (int r = 0; r < RI; ++r) {
+        wn[r] = ldw(r, 0);
+    }
+    for (uint32_t sb = 0; sb < n_sub; ++sb) {
+        const uint32_t sn = sb + 1 < n_sub ? sb + 1 : sb;
+        uint4 wv[RI];
+#pragma unroll
+        for (int r = 0; r < RI; ++r) {
+            wv[r] = wn[r];
+            wn[r] = ldw(r, sn);
+        }
+        if (BITS == 4) {
+#pragma unroll
+            for (int r = 0; r < RI; ++r) {
+                wv[r].x ^= 0x88888888u; wv[r].y ^= 0x88888888u; wv[r].z ^= 0x88888888u; wv[r].w ^= 0x88888888u;
+            }
+#pragma unroll
+            for (int qd = 0; qd < 4; ++qd) {
+                const uint32_t * __restrict__ aq = ab + ((size_t) sb * 4 + qd) * TJ;
+                uint32_t av[TJ];
+#pragma unroll
+                for (int j = 0; j < TJ; ++j) {
+                    av[j] = aq[j];
+                }
+#pragma unroll
+                for (int r = 0; r < RI; ++r) {
+                    const uint32_t wd = w4r_comp(wv[r], qd);
+#pragma unroll
+                    for (int j = 0; j < TJ; ++j) {
+                        acc[r][j] = __builtin_amdgcn_sdot8((int) wd, (int) av[j], acc[r][j], false);
+                    }
+                }
+            }
+        } else {
+            uint4 lo[RI], hi[RI];
+#pragma unroll
+            for (int r = 0; r < RI; ++r) {
+                rp_q40_expand(wv[r], lo[r], hi[r]);
+            }
+#pragma unroll
+            for (int qd = 0; qd < 8; ++qd) {
+                const uint32_t * __restrict__ aq = ab + ((size_t) sb * 8 + qd) * TJ;
+                uint32_t av[TJ];
+#pragma unroll
+                for (int j = 0; j < TJ; ++j) {
+                    av[j] = aq[j];
+                }
+#pragma unroll
+                for (int r = 0; r < RI; ++r) {
+                    const uint32_t wd = qd < 4 ? w4r_comp(lo[r], qd) : w4r_comp(hi[r], qd - 4);
+#pragma unroll
+                    for (int j = 0; j < TJ; ++j) {
+                        acc[r][j] = __builtin_amdgcn_sdot4((int) wd, (int) av[j], acc[r][j], false);
+                    }
+                }
+            }
+        }
+    }
+
+    const uint16_t * __restrict__ dp = reinterpret_cast<const uint16_t *>(w + g.dplane_off);
+#pragma unroll
+    for (int r = 0; r < RI; ++r) {
+        const uint32_t row = (rblk * RI + r) * 64 + lane;
+        if (row < ne1) {
+            const float d = rp_traits<GGML_TYPE_Q4_0>::scale(dp[(size_t) row * n_sub]);
+#pragma unroll
+            for (int j = 0; j < TJ; ++j) {
+                const uint32_t t = tile * TJ + j;
+                if (t < T) {
+                    y[(size_t) t * dst_s1 + row] = (float) acc[r][j] * (d * as[t]);
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(w, wil, A, as, y, ne0, ne1, T, dst_s1);
+    NO_DEVICE_CODE;
+#endif
+}
+
+template <int RI>
+static __global__ void w4row_interleave(const uint8_t * __restrict__ w, uint4 * __restrict__ dst,
+        const uint32_t ne0, const uint32_t ne1, const size_t n) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    const typename rp_traits<GGML_TYPE_Q4_0>::geom g(ne0, ne1);
+    const uint32_t lane = i % 64;
+    const uint32_t r    = (i / 64) % RI;
+    const size_t   q    = i / (64 * RI);
+    const uint32_t sb   = q % g.n_sub;
+    const uint32_t rblk = q / g.n_sub;
+    const uint32_t row  = (rblk * RI + r) * 64 + lane;
+    dst[i] = row < ne1 ? reinterpret_cast<const uint4 *>(w)[(size_t) row * g.rs_u4 + sb] : make_uint4(0, 0, 0, 0);
+}
+
+// Interleaved weight copies (one per weight tensor and row grouping RI), made on first use: about the size of the
+// tensor's nibbles again. Freed with the weight buffer (ggml_cuda_w4row_purge), so a later model at the same
+// address never sees a stale copy.
+static std::mutex                                         s_il_mutex;
+static std::map<std::pair<const void *, int>, uint4 *>   s_il_cache;
+
+void ggml_cuda_w4row_purge(const void * base, size_t size) {
+    std::lock_guard<std::mutex> lock(s_il_mutex);
+    const char * lo = (const char *) base;
+    for (auto it = s_il_cache.begin(); it != s_il_cache.end();) {
+        const char * a = (const char *) it->first.first;
+        if (a >= lo && a < lo + size) {
+            CUDA_CHECK(cudaFree(it->second));
+            it = s_il_cache.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+static const uint4 * w4row_il_get(const uint8_t * w, const int ri, const int64_t ne0, const int64_t ne1, cudaStream_t stream) {
+    std::lock_guard<std::mutex> lock(s_il_mutex);
+    auto & cache = s_il_cache;
+    auto it = cache.find({w, ri});
+    if (it != cache.end()) {
+        return it->second;
+    }
+    const size_t n = (size_t) ((ne1 + 64 * ri - 1) / (64 * ri)) * (ne0 / 32) * ri * 64;
+    uint4 * d = nullptr;
+    if (cudaMalloc(&d, n * sizeof(uint4)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        static bool s_said = false;
+        if (!s_said) {
+            s_said = true;
+            GGML_LOG_WARN("w4row: no VRAM for the interleaved weight copy (%zu MiB), using the MMQ path\n",
+                n * sizeof(uint4) >> 20);
+        }
+        return nullptr;
+    }
+    const unsigned nb = (unsigned) ((n + 255) / 256);
+    switch (ri) {
+        case 1: w4row_interleave<1><<<nb, 256, 0, stream>>>(w, d, (uint32_t) ne0, (uint32_t) ne1, n); break;
+        case 2: w4row_interleave<2><<<nb, 256, 0, stream>>>(w, d, (uint32_t) ne0, (uint32_t) ne1, n); break;
+        case 4: w4row_interleave<4><<<nb, 256, 0, stream>>>(w, d, (uint32_t) ne0, (uint32_t) ne1, n); break;
+        default: GGML_ABORT("w4row: bad RI");
+    }
+    CUDA_CHECK(cudaGetLastError());
+    cache[{w, ri}] = d;
+    return d;
+}
+
+template <int BITS, int RI, int TJ>
+static bool w4row_launch(ggml_backend_cuda_context & ctx, const uint8_t * w, const float * x, const int64_t s11,
+        float * y, const int64_t ne00, const int64_t ne01, const int64_t ne11, const uint32_t dst_s1, const float clip) {
+    cudaStream_t stream = ctx.stream();
+    const uint4 * wil = w4row_il_get(w, RI, ne00, ne01, stream);
+    if (wil == nullptr) {
+        return false;
+    }
+    const int64_t T_pad = (ne11 + TJ - 1) / TJ * TJ;
+    ggml_cuda_pool_alloc<uint32_t> A(ctx.pool(), T_pad * ne00 / (BITS == 8 ? 4 : 8));
+    ggml_cuda_pool_alloc<float>    as(ctx.pool(), T_pad);
+    w4row_quant<BITS, TJ><<<(unsigned) T_pad, 256, 0, stream>>>(x, s11, (int) ne00, (int) ne11, A.get(), as.get(), clip);
+    const dim3 grid((unsigned) (T_pad / TJ), (unsigned) ((ne01 + 64 * RI - 1) / (64 * RI)), 1);
+    w4row_gemm_k<BITS, RI, TJ, true><<<grid, 64, 0, stream>>>(w, wil, A.get(), as.get(), y,
+        (uint32_t) ne00, (uint32_t) ne01, (uint32_t) ne11, dst_s1);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+bool ggml_cuda_w4row_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const uint8_t * w,
+        const ggml_tensor * src1, ggml_tensor * dst) {
+    const w4row_cfg & c = w4row_get();
+    if (!c.gemm || src0->type != GGML_TYPE_Q4_0 || src0->ne[2] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) {
+        return false;
+    }
+    const int64_t ne00 = src0->ne[0];
+    const int64_t ne01 = src0->ne[1];
+    const int64_t ne11 = src1->ne[1];
+    if (ne11 < c.min_tok || ne00 % 32 != 0 || !ggml_cuda_repack_is_rowscale(src0)) {
+        return false;
+    }
+    static std::once_flag s_said;
+    std::call_once(s_said, [&] {
+        std::string keep;
+        for (const auto & k : c.a8_keep) {
+            keep += (keep.empty() ? "" : ",") + k;
+        }
+        GGML_LOG_WARN("w4row: integer GEMM for W4-row tensors (A%d, clip %.2f, A8 kept for [%s], from %d tokens)\n",
+            c.a4 ? 4 : 8, c.clip, c.a4 ? keep.c_str() : "all", c.min_tok);
+    });
+    bool a4 = c.a4 != 0;
+    for (const auto & k : c.a8_keep) {
+        if (a4 && strstr(src0->name, k.c_str()) != nullptr) {
+            a4 = false;
+        }
+    }
+    // GGML_CUDA_W4ROW_TILE = RI * 100 + TJ (rows per lane x 64, tokens per tile)
+    static const int tile = [] { const char * e = getenv("GGML_CUDA_W4ROW_TILE"); return e ? atoi(e) : 216; }();
+    const int64_t  s11    = src1->nb[1] / sizeof(float);
+    const uint32_t dst_s1 = dst->nb[1] / sizeof(float);
+    const float  * x      = (const float *) src1->data;
+    float        * y      = (float *) dst->data;
+#define W4R_CASE(RI_, TJ_) case RI_ * 100 + TJ_: \
+        return a4 ? w4row_launch<4, RI_, TJ_>(ctx, w, x, s11, y, ne00, ne01, ne11, dst_s1, c.clip) \
+                  : w4row_launch<8, RI_, TJ_>(ctx, w, x, s11, y, ne00, ne01, ne11, dst_s1, 1.0f);
+    switch (tile) {
+        W4R_CASE(1, 16)
+        W4R_CASE(1, 32)
+        W4R_CASE(2, 8)
+        W4R_CASE(2, 32)
+        W4R_CASE(4, 8)
+        W4R_CASE(4, 16)
+        default: W4R_CASE(2, 16)
+    }
+#undef W4R_CASE
+}

@@ -849,6 +849,8 @@ static void ggml_backend_cuda_repack_buffer_free_buffer(ggml_backend_buffer_t bu
     repack_view_cache_purge(ctx->device, ggml_backend_buffer_get_base(buffer),
         ggml_backend_buffer_get_size(buffer));
     rowscale_purge(ggml_backend_buffer_get_base(buffer), ggml_backend_buffer_get_size(buffer));
+    ggml_cuda_set_device(ctx->device);
+    ggml_cuda_w4row_purge(ggml_backend_buffer_get_base(buffer), ggml_backend_buffer_get_size(buffer));
     if (s_cuda_free_buffer != nullptr) {
         s_cuda_free_buffer(buffer);
     }

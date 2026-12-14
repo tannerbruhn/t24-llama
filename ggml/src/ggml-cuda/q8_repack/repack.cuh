@@ -25,6 +25,14 @@ inline bool ggml_cuda_repack_is_rowscale(const ggml_tensor *) {
     return false;
 }
 
+inline bool ggml_cuda_w4row_gemm(ggml_backend_cuda_context &, const ggml_tensor *, const uint8_t *,
+        const ggml_tensor *, ggml_tensor *) {
+    return false;
+}
+
+inline void ggml_cuda_w4row_purge(const void *, size_t) {
+}
+
 inline void ggml_cuda_repack_set_tensor_async(
         int, cudaStream_t, ggml_tensor *, const void *, size_t, size_t) {
     GGML_ABORT("repacked weights are unavailable on MUSA");
@@ -85,6 +93,12 @@ bool ggml_cuda_repack_mul_mat_should_fire(const ggml_tensor * src0);
 // detected from the canonical bytes at upload. Kernels may then read one scale slot per row: same values, so
 // results are bit-identical, with ~1/9 fewer weight bytes from memory. GGML_CUDA_RP_ROWSCALE=0 turns it off.
 bool ggml_cuda_repack_is_rowscale(const ggml_tensor * t);
+
+// W4-row integer GEMM (prefill, opt-in by env): true when it ran the product.
+bool ggml_cuda_w4row_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const uint8_t * w,
+    const ggml_tensor * src1, ggml_tensor * dst);
+// Frees the W4-row GEMM's weight copies that belong to a freed buffer.
+void ggml_cuda_w4row_purge(const void * base, size_t size);
 
 // Async-upload path: canonical chunks stage into per-device scratch and the
 // device-side repack kernel runs when the tensor completes. The scratch is
