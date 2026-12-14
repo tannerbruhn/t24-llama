@@ -1,6 +1,8 @@
 // MoE entry point (mul_mat_id) for repacked Q8_0 weights: route tokens to their
 // experts, then run the mat-vec (single token) or tiled GEMM (multi-token) path.
 #include "repack.cuh"
+
+#include <cstdlib>
 #include "repack-common.cuh"
 #include "repack-kernels.cuh"
 #include "flashnext-moe.cuh"
@@ -258,9 +260,12 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
     constexpr int BN_ID   = 64 * MMQ_RP_Q8_TN;      // 64-wide tile
     constexpr int BN_W32  = 32 * 1;                 // 32-wide tile, TN==1
     // The 64-wide tile spills 5 VGPR (occupancy 2 against the 32-wide's 3), so it
-    // only pays once every expert can fill it twice. Columns come per expert, not
-    // per ubatch, which is why the crossover moves with the expert count.
-    const bool use_w32 = n_assign < 2 * BN_ID * ne02;
+    // only pays once every expert can fill it about once (BN_ID = 128 columns).
+    // Columns come per expert, not per ubatch, which is why the crossover moves
+    // with the expert count. gfx906, 128 experts top-8, pp2048: 64-wide is -7% at
+    // 8192 assignments, +1.6% at 16384. GGML_CUDA_RP_ID_TILE=32|64 forces one.
+    static const int rp_id_tile = [] { const char * e = getenv("GGML_CUDA_RP_ID_TILE"); return e ? atoi(e) : 0; }();
+    const bool use_w32 = rp_id_tile == 32 ? true : rp_id_tile == 64 ? false : n_assign < BN_ID * ne02;
 
     switch (wtype) {
         case GGML_TYPE_Q8_0:
