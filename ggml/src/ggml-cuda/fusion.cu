@@ -2853,6 +2853,30 @@ static int ggml_cuda_try_fuse_rp_add(ggml_backend_cuda_context * cuda_ctx, ggml_
     return j - i;
 }
 
+// gfx906 repack: a single-row SwiGLU feeding a single-token repacked mat-vec (dense ffn_down). The SwiGLU kernel writes
+// the mat-vec's activation planes too, so the mat-vec skips its quantize launch; the mat-vec (with its residual ADD
+// when that fuses) runs here as well.
+static int ggml_cuda_try_fuse_rp_swiglu_q(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (!ggml_cuda_rp_swiglu_q_enabled() || i + 1 >= cgraph->n_nodes || !cuda_ctx->stream_context().concurrent_events.empty()) {
+        return 0;
+    }
+    ggml_tensor *       glu = cgraph->nodes[i];
+    const ggml_tensor * mm  = cgraph->nodes[i + 1];
+    if (glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0 ||
+            mm->op != GGML_OP_MUL_MAT || mm->src[1] != glu || !ggml_cuda_rp_q4_0_mmv_supported(mm) ||
+            ggml_get_src_scale(mm, 0) != nullptr) {
+        return 0;
+    }
+    if (!ggml_cuda_rp_swiglu_q(*cuda_ctx, glu)) {
+        return 0;
+    }
+    if (int n = ggml_cuda_try_fuse_rp_add(cuda_ctx, cgraph, i + 1)) {
+        return 1 + n;
+    }
+    ggml_cuda_rp_q4_0_mmv(*cuda_ctx, mm);
+    return 1;
+}
+
 // gfx906 repack: up to RP_Q4_MAX_MATS consecutive single-token Q4_0 mat-vecs reading one src1 (q/k/v, gate/up)
 // run as a single launch. View/no-op nodes between them are allowed; anything else ends the group.
 static int ggml_cuda_try_fuse_rp_q4_multi(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
@@ -2892,6 +2916,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     ggml_tensor * node = cgraph->nodes[i];
 
+    if (node->op == GGML_OP_GLU) {
+        if (int n = ggml_cuda_try_fuse_rp_swiglu_q(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
     if (node->op == GGML_OP_MUL_MAT_ID) {
         if (int n = ggml_cuda_try_fuse_rp_down_red(cuda_ctx, cgraph, i)) {
             return n;

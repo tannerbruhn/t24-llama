@@ -1000,3 +1000,60 @@ bool ggml_cuda_rp_add_enabled() {
     static const bool on = rp_q4_env("GGML_CUDA_RP_ADD", 1) != 0;
     return on;
 }
+
+// SwiGLU (split form, one row) that also writes the activation planes the next repacked mat-vec reads, claiming the
+// activation cache for the GLU tensor: the down projection's own quantize launch then hits. Values: silu(g) * u as
+// unary_gated_op_kernel computes it, planes as rp_q4_0_quantize_x writes them.
+static __global__ void rp_swiglu_q(const float * __restrict__ x, const float * __restrict__ g, float * __restrict__ dst,
+        int8_t * __restrict__ q, half2 * __restrict__ ds, const int ne) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const float xv = i < ne ? x[i] : 0.0f;
+    const float gv = i < ne ? g[i] : 0.0f;
+    const float v  = i < ne ? (xv / (1.0f + expf(-xv))) * gv : 0.0f;
+    float amax = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+    }
+    const float d  = amax / 127.0f;
+    const int   qv = amax == 0.0f ? 0 : (int) roundf(v / d);
+    int sq = qv;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        sq += __shfl_xor(sq, o, 32);
+    }
+    if (i < ne) {
+        dst[i] = v;
+        q[i]   = (int8_t) qv;
+        if ((threadIdx.x & 31) == 0) {
+            half2 o;
+            *reinterpret_cast<__half *>(&o) = __float2half(d);
+            *(reinterpret_cast<int16_t *>(&o) + 1) = (int16_t) sq;
+            ds[i >> 5] = o;
+        }
+    }
+}
+
+bool ggml_cuda_rp_swiglu_q_enabled() {
+    static const bool on = rp_q4_env("GGML_CUDA_RP_SWIGLU_Q", 1) != 0;
+    return on;
+}
+
+bool ggml_cuda_rp_swiglu_q(ggml_backend_cuda_context & ctx, ggml_tensor * glu) {
+    const ggml_tensor * x = glu->src[0];
+    const ggml_tensor * g = glu->src[1];
+    const int64_t ne = ggml_nelements(glu);
+    if (g == nullptr || ggml_nrows(glu) != 1 || ne % 32 != 0 || x->type != GGML_TYPE_F32 || g->type != GGML_TYPE_F32 ||
+            glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || !ggml_is_contiguous(g) || !ggml_is_contiguous(glu) ||
+            ggml_nelements(x) != ne || ggml_nelements(g) != ne) {
+        return false;
+    }
+    char * xb = ggml_cuda_rp_xcache_claim(ctx, glu, ne);
+    if (xb == nullptr) {
+        return false;
+    }
+    rp_swiglu_q<<<(ne + 255) / 256, 256, 0, ctx.stream()>>>((const float *) x->data, (const float *) g->data,
+        (float *) glu->data, (int8_t *) xb, (half2 *) (xb + ne), (int) ne);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}

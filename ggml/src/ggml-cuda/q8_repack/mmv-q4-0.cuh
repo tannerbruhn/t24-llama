@@ -32,5 +32,8 @@ void ggml_cuda_rp_mmv_glu_id(ggml_backend_cuda_context & ctx, const ggml_tensor 
 bool ggml_cuda_rp_down_red_enabled();
 void ggml_cuda_rp_mmv_down_red(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const ggml_tensor * weights,
         const ggml_tensor * residual, ggml_tensor * dst);
+// SwiGLU (split, one row, f32) that also writes the activation planes for the next repacked mat-vec; false = not done
+bool ggml_cuda_rp_swiglu_q_enabled();
+bool ggml_cuda_rp_swiglu_q(ggml_backend_cuda_context & ctx, ggml_tensor * glu);
 // claim the activation cache for t (planes written by the caller); nullptr if unavailable
 char * ggml_cuda_rp_xcache_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * t, int64_t ne00);
