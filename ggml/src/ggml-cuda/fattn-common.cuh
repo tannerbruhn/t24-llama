@@ -1,6 +1,9 @@
 #pragma once
 
 #include "common.cuh"
+#if defined(GGML_USE_HIP)
+#include "q8_repack/mmv-q4-0.cuh"
+#endif
 #include "convert.cuh"
 #include "cp-async.cuh"
 #include "mma.cuh"
@@ -1253,7 +1256,9 @@ static __global__ void flash_attn_combine_results(
         const float  * VKQ_parts_ptr,
         const float2 * VKQ_meta_ptr,
         float * dst_ptr,
-        const int parallel_blocks) {
+        const int parallel_blocks,
+        int8_t * q_ptr,
+        half2  * qds_ptr) {
     ggml_cuda_pdl_lc();
     const float  * GGML_CUDA_RESTRICT VKQ_parts = VKQ_parts_ptr;
     const float2 * GGML_CUDA_RESTRICT VKQ_meta  = VKQ_meta_ptr;
@@ -1302,7 +1307,41 @@ static __global__ void flash_attn_combine_results(
         VKQ_denominator += KQ_max_scale * meta[l].y;
     }
 
-    dst[tid] = fattn_normalize(VKQ_numerator, VKQ_denominator);
+    const float v = fattn_normalize(VKQ_numerator, VKQ_denominator);
+    dst[tid] = v;
+
+    if (q_ptr != nullptr) {
+        // the q8_repack activation planes of dst (rp_q4_0_quantize_x, same arithmetic): int8 per value, per 32 values
+        // {d (half), integer sum (int16)}; o_proj's mat-vec then finds them in its activation cache
+        const int i = j_dst_unrolled*D + tid;
+        float amax = fabsf(v);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+#ifdef GGML_USE_HIP
+            amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+#else
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, o, 32));
+#endif
+        }
+        const float d  = amax / 127.0f;
+        const int   qv = amax == 0.0f ? 0 : (int) roundf(v / d);
+        int sq = qv;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+#ifdef GGML_USE_HIP
+            sq += __shfl_xor(sq, o, 32);
+#else
+            sq += __shfl_xor_sync(0xffffffff, sq, o, 32);
+#endif
+        }
+        q_ptr[i] = (int8_t) qv;
+        if ((tid & 31) == 0) {
+            half2 o;
+            *reinterpret_cast<__half *>(&o) = __float2half(d);
+            *(reinterpret_cast<int16_t *>(&o) + 1) = (int16_t) sq;
+            qds_ptr[i >> 5] = o;
+        }
+    }
 }
 
 template <int DV, int ncols1, int ncols2, typename T_K_stride, typename T_V_stride>
@@ -1312,6 +1351,10 @@ void launch_fattn(
     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const bool use_sparse,
     const int warp_size = WARP_SIZE, const bool async_kv_preload = false
 ) {
+    // one-shot request from the graph walk (see ggml_cuda_try_fuse): taken here, so it never outlives this launch
+    const ggml_tensor * rp_fa_q_t = ctx.rp_fa_q_t;
+    ctx.rp_fa_q_t = nullptr;
+    GGML_UNUSED(rp_fa_q_t);
     constexpr int ncols = ncols1 * ncols2;
 
     const ggml_tensor * Q = dst->src[0];
@@ -1701,9 +1744,22 @@ void launch_fattn(
         const dim3 blocks_num_combine(Q->ne[1], Q->ne[2], Q->ne[3]);
         const size_t nbytes_shared_combine = parallel_blocks*sizeof(float2);
 
+        int8_t * rq  = nullptr;
+        half2  * rqd = nullptr;
+#if defined(GGML_USE_HIP)
+        if (rp_fa_q_t != nullptr && DV % 32 == 0 && Q->ne[1] == 1 && Q->ne[3] == 1 && rp_fa_q_t->data == KQV->data &&
+                ggml_nelements(rp_fa_q_t) == ggml_nelements(KQV) && ggml_is_contiguous(KQV)) {
+            char * xb = ggml_cuda_rp_xcache_claim(ctx, rp_fa_q_t, ggml_nelements(rp_fa_q_t));
+            if (xb != nullptr) {
+                rq  = (int8_t *) xb;
+                rqd = (half2 *) (xb + ggml_nelements(rp_fa_q_t));
+            }
+        }
+#endif // defined(GGML_USE_HIP)
+
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream);
         ggml_cuda_kernel_launch(flash_attn_combine_results<DV>, launch_params,
-            dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks);
+            dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks, rq, rqd);
     }
     CUDA_CHECK(cudaGetLastError());
 }

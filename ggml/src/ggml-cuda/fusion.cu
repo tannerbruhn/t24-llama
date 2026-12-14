@@ -2970,6 +2970,25 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     ggml_tensor * node = cgraph->nodes[i];
 
+    if (node->op == GGML_OP_FLASH_ATTN_EXT) {
+        // gfx906 repack: when the next real node is a repacked single-token mat-vec of this output (o_proj), the
+        // combine kernel writes its activation planes and the mat-vec's own quantize launch hits the cache.
+        static const bool fa_q = [] { const char * e = getenv("GGML_CUDA_RP_FA_Q"); return e == nullptr || atoi(e) != 0; }();
+        cuda_ctx->rp_fa_q_t = nullptr;
+        for (int j = i + 1; fa_q && j < cgraph->n_nodes; ++j) {
+            const ggml_tensor * t = cgraph->nodes[j];
+            if (ggml_cuda_is_view_or_noop(t)) {
+                continue;
+            }
+            const ggml_tensor * s1 = t->op == GGML_OP_MUL_MAT ? t->src[1] : nullptr;
+            if (s1 != nullptr && (s1 == node || s1->view_src == node) && s1->data == node->data &&
+                    ggml_get_src_scale(t, 0) == nullptr && ggml_cuda_rp_q4_0_mmv_supported(t)) {
+                cuda_ctx->rp_fa_q_t = s1;
+            }
+            break;
+        }
+    }
+
     if (node->op == GGML_OP_GLU) {
         if (int n = ggml_cuda_try_fuse_rp_swiglu_q(cuda_ctx, cgraph, i)) {
             return n;

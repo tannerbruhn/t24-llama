@@ -1498,6 +1498,8 @@ struct ggml_backend_cuda_context {
     // q8_repack: maximum output columns known to fit its quantized-activation workspace
     int64_t repack_workspace_cols_cap = 0;
     bool repack_workspace_cols_cap_logged = false;
+    // q8_repack: the next flash-attention combine also writes the activation planes for this tensor (o_proj's src1)
+    const ggml_tensor * rp_fa_q_t = nullptr;
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     void * cublas_workspaces[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     size_t cublas_workspace_sizes[GGML_CUDA_MAX_DEVICES] = {};
