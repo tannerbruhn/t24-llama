@@ -63,6 +63,7 @@ struct rp_q4_mats {
     int             n;
     uint32_t        rs_mask;                    // bit k: matrix k is Q4_0 with one scale per row (W4-row)
     uint32_t        rs_late;                    // RS kernel: row scale after the lane reduction (1) or per term (0)
+    const float *   res[RP_Q4_MAX_MATS];        // plain single-token mode: dst = W x + res (a fused residual ADD), or nullptr
 };
 
 struct rp_q4_ids {
@@ -99,6 +100,7 @@ static __global__ void __launch_bounds__(256) rp_mmv(
 
     const uint8_t * w;
     const uint8_t * w1 = mats.w[1];   // GLU: the up matrix (per expert in ID mode)
+    const float *   res = nullptr;    // fused residual ADD (plain dense mode)
     float *         dst;
     uint32_t        ne01;
     uint32_t        wave_local;
@@ -141,6 +143,7 @@ static __global__ void __launch_bounds__(256) rp_mmv(
         }
         w          = mats.w[m];
         dst        = mats.dst[m];
+        res        = mats.res[m];
         ne01       = mats.ne01[m];
         wave_local = wave - (m > 0 ? mats.wave_end[m - 1] : 0);
     }
@@ -397,7 +400,8 @@ static __global__ void __launch_bounds__(256) rp_mmv(
                     const float SQRT_2_OVER_PI = 0.79788456080286535587989211986876f;
                     dst[row0 + r] = 0.5f * gt * (1.0f + tanhf(SQRT_2_OVER_PI * gt * (1.0f + GELU_COEF_A * gt * gt))) * acc[0][NM - 1][r];
                 } else {
-                    dst[row0 + r] = acc[0][0][r];
+                    // ADD(mm, residual) in either operand order: IEEE addition is commutative
+                    dst[row0 + r] = res != nullptr ? acc[0][0][r] + res[row0 + r] : acc[0][0][r];
                 }
             }
         }
@@ -623,7 +627,22 @@ static void rp_mmv_launch(const rp_q4_mats & mats, const rp_q4_ids & idp, const 
     GGML_ABORT("rp_mmv: no instance for lpr %d u %d", lpr, u);
 }
 
+static void rp_mmv_multi_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * const * mms, const int n,
+        ggml_tensor * out0, const ggml_tensor * res0);
+
 void ggml_cuda_rp_q4_0_mmv_multi(ggml_backend_cuda_context & ctx, const ggml_tensor * const * mms, const int n) {
+    rp_mmv_multi_impl(ctx, mms, n, nullptr, nullptr);
+}
+
+// one single-token mat-vec whose result feeds a residual ADD: writes mm + residual to out (the ADD node)
+void ggml_cuda_rp_q4_0_mmv_add(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const ggml_tensor * residual,
+        ggml_tensor * out) {
+    GGML_ASSERT(mm->src[1]->ne[1] == 1 && residual->type == GGML_TYPE_F32 && ggml_nelements(residual) == mm->ne[0]);
+    rp_mmv_multi_impl(ctx, &mm, 1, out, residual);
+}
+
+static void rp_mmv_multi_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * const * mms, const int n,
+        ggml_tensor * out0, const ggml_tensor * res0) {
     GGML_ASSERT(n >= 1 && n <= RP_Q4_MAX_MATS);
     const ggml_tensor * src1 = mms[0]->src[1];
     const int64_t       ne00 = mms[0]->src[0]->ne[0];
@@ -661,6 +680,11 @@ void ggml_cuda_rp_q4_0_mmv_multi(ggml_backend_cuda_context & ctx, const ggml_ten
     }
     mats.n = n;
     mats.rs_late = rp_rowscale_late();
+    if (out0 != nullptr) {
+        GGML_ASSERT(n == 1 && ncols == 1);
+        mats.dst[0] = (float *) out0->data;
+        mats.res[0] = (const float *) res0->data;
+    }
     const rp_q4_ids idp = {};
     const int8_t * xq  = (const int8_t *) xb;
     const half2  * xds = (const half2 *) (xb + ncols * ne00);
@@ -970,4 +994,9 @@ void ggml_cuda_rp_mmv_down_red(ggml_backend_cuda_context & ctx, const ggml_tenso
         default: rp_mmv_down_red< 8, R><<<grid, block, 0, stream>>>(w, es, id, wt, xq, xd, rs, o, (uint32_t) ne00, (uint32_t) ne01); break;
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+bool ggml_cuda_rp_add_enabled() {
+    static const bool on = rp_q4_env("GGML_CUDA_RP_ADD", 1) != 0;
+    return on;
 }

@@ -2804,6 +2804,55 @@ static int ggml_cuda_try_fuse_rp_down_red(ggml_backend_cuda_context * cuda_ctx, 
     return 0;
 }
 
+// gfx906 repack: a single-token mat-vec (o_proj, down) and the residual ADD that consumes it, as one launch.
+// The ADD may be in place on the residual: each output element is read and written by the same lane.
+static int ggml_cuda_try_fuse_rp_add(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (!ggml_cuda_rp_add_enabled() || !cuda_ctx->stream_context().concurrent_events.empty()) {
+        return 0;
+    }
+    const ggml_tensor * mm = cgraph->nodes[i];
+    if (!ggml_cuda_rp_q4_0_mmv_supported(mm) || mm->src[1]->ne[1] != 1 || ggml_get_src_scale(mm, 0) != nullptr ||
+            !ggml_is_contiguous(mm)) {
+        return 0;
+    }
+    int j = i + 1;
+    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+        ++j;
+    }
+    if (j >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * add = cgraph->nodes[j];
+    if (add->op != GGML_OP_ADD || add->type != GGML_TYPE_F32 || !ggml_is_contiguous(add) ||
+            ggml_nelements(add) != ggml_nelements(mm) || (add->src[0] == mm) == (add->src[1] == mm)) {
+        return 0;
+    }
+    const ggml_tensor * residual = add->src[0] == mm ? add->src[1] : add->src[0];
+    if (residual->type != GGML_TYPE_F32 || !ggml_is_contiguous(residual) || !ggml_are_same_shape(residual, add)) {
+        return 0;
+    }
+    std::vector<ggml_op> ops;
+    std::vector<int> idxs;
+    for (int k = i; k <= j; ++k) {
+        if (k == i || k == j) {
+            ops.push_back(cgraph->nodes[k]->op);
+            idxs.push_back(k);
+        }
+    }
+    const int out_idx = j;
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs.data(), (int) idxs.size(), ops.data(), &out_idx, 1)) {
+        return 0;
+    }
+    // the output may be the residual itself (in-place ADD), never a partial overlap of it
+    const int64_t o0 = (int64_t) add->data, o1 = o0 + (int64_t) ggml_nbytes(add);
+    const int64_t r0 = (int64_t) residual->data, r1 = r0 + (int64_t) ggml_nbytes(residual);
+    if (o0 < r1 && r0 < o1 && o0 != r0) {
+        return 0;
+    }
+    ggml_cuda_rp_q4_0_mmv_add(*cuda_ctx, mm, residual, add);
+    return j - i;
+}
+
 // gfx906 repack: up to RP_Q4_MAX_MATS consecutive single-token Q4_0 mat-vecs reading one src1 (q/k/v, gate/up)
 // run as a single launch. View/no-op nodes between them are allowed; anything else ends the group.
 static int ggml_cuda_try_fuse_rp_q4_multi(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
@@ -2853,6 +2902,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
     if (node->op == GGML_OP_MUL_MAT) {
         if (int n = ggml_cuda_try_fuse_rp_glu(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+        if (int n = ggml_cuda_try_fuse_rp_add(cuda_ctx, cgraph, i)) {
             return n;
         }
         if (int n = ggml_cuda_try_fuse_rp_q4_multi(cuda_ctx, cgraph, i)) {

@@ -12,6 +12,10 @@ bool ggml_cuda_rp_q4_0_mmv_supported(const ggml_tensor * mm);
 void ggml_cuda_rp_q4_0_mmv(ggml_backend_cuda_context & ctx, const ggml_tensor * mm);
 // n (<= RP_Q4_MAX_MATS) supported MUL_MATs that share src1, ne00 and weight type, in one launch
 void ggml_cuda_rp_q4_0_mmv_multi(ggml_backend_cuda_context & ctx, const ggml_tensor * const * mms, int n);
+// one supported single-token mat-vec followed by ADD(mm, residual): writes mm + residual to out in one launch
+bool ggml_cuda_rp_add_enabled();
+void ggml_cuda_rp_q4_0_mmv_add(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const ggml_tensor * residual,
+        ggml_tensor * out);
 // MUL_MAT_ID, one token, repacked Q4_0/Q8_0 experts
 bool ggml_cuda_rp_q4_0_mmv_id_supported(const ggml_tensor * mm);
 void ggml_cuda_rp_q4_0_mmv_id(ggml_backend_cuda_context & ctx, const ggml_tensor * mm);
