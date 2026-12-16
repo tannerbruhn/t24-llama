@@ -1614,7 +1614,10 @@ void launch_fattn(
         // gfx906 pp2048 ub 2048: Qwen3-30B-A3B +4.3%, Qwen3-8B +1.9%, 27B hybrid flat.
         // Same distance from -fa off as the split path (mean KLD 0.0024 vs 0.0028).
         static const int fa_pb1_min = [] { const char * e = getenv("GGML_CUDA_FA_PB1_MIN"); return e ? atoi(e) : 256; }();
-        if (GGML_CUDA_CC_IS_GCN(cc) && fa_pb1_min > 0 && Q->ne[1] >= fa_pb1_min) {
+        // Only up to GGML_CUDA_FA_PB1_MAX_KV cells (default 16384): at 32k the split wins again on
+        // the 30B (pp2048 312 vs 304 t/s); at 8k one split is equal there and +1.3% on the 8B.
+        static const int fa_pb1_max_kv = [] { const char * e = getenv("GGML_CUDA_FA_PB1_MAX_KV"); return e ? atoi(e) : 16384; }();
+        if (GGML_CUDA_CC_IS_GCN(cc) && fa_pb1_min > 0 && Q->ne[1] >= fa_pb1_min && K->ne[1] <= fa_pb1_max_kv) {
             pb_cap          = 1;
             parallel_blocks = 1;
         }
