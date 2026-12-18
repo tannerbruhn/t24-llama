@@ -73,8 +73,10 @@ struct rp_q4_ids {
     const int32_t * ids;            // [n_used] for the single token
     float *         dst;            // dst column of slot k at dst + k * dst_s1
     uint32_t        dst_s1;
-    uint32_t        ne11;           // activation columns: 1 (shared) or n_used (one per slot)
+    uint32_t        ne11;           // activation columns per token: 1 (shared) or n_used (one per slot)
     uint32_t        ne01;
+    uint32_t        n_used;         // slots per token: grid y = n_used * tokens, token = slot / n_used
+    uint32_t        ids_s1;         // ids row stride in elements (top-k ids are a view of the argsort rows)
 };
 
 // GLU = 0: plain mat-vec. GLU = 1 (SwiGLU) / 2 (GeGLU, tanh form): mats.w[0] = gate, mats.w[1] = up, same shape;
@@ -108,7 +110,8 @@ static __global__ void __launch_bounds__(256) rp_mmv(
     const half2   * xdsm = xds;
     if constexpr (ID) {
         const uint32_t slot = blockIdx.y;
-        const int32_t  e    = idp.ids[slot];
+        const uint32_t tok  = slot / idp.n_used;
+        const int32_t  e    = idp.ids[tok * idp.ids_s1 + (slot - tok * idp.n_used)];
         if (e < 0) {
             return;
         }
@@ -119,7 +122,7 @@ static __global__ void __launch_bounds__(256) rp_mmv(
         dst        = idp.dst + (size_t) slot * idp.dst_s1;
         ne01       = idp.ne01;
         wave_local = __builtin_amdgcn_readfirstlane(blockIdx.x * blockDim.y + threadIdx.y);
-        const uint32_t col = idp.ne11 == 1 ? 0 : slot;
+        const uint32_t col = idp.ne11 == 1 ? tok : slot;
         xqm  = xq  + (size_t) col * ne00;
         xdsm = xds + (size_t) col * (ne00 / 32);
     } else if constexpr (GLU != 0) {
@@ -485,7 +488,9 @@ bool ggml_cuda_rp_glu_id_enabled() {
     return on;
 }
 
-bool ggml_cuda_rp_q4_0_mmv_id_supported(const ggml_tensor * mm) {
+// max_tok 1: the fused GLU / down-reduction launches (one token). The plain launch takes up to 8 tokens
+// (parallel decode), one grid row per (token, slot).
+static bool rp_mmv_id_ok(const ggml_tensor * mm, const int64_t max_tok) {
     static const bool on = rp_q4_env("GGML_CUDA_RP_MMV_ID", 1) != 0;
     if (!on || mm->op != GGML_OP_MUL_MAT_ID || !ggml_cuda_rp_q4_0_mmv_enabled()) {
         return false;
@@ -494,12 +499,22 @@ bool ggml_cuda_rp_q4_0_mmv_id_supported(const ggml_tensor * mm) {
     const ggml_tensor * src1 = mm->src[1];
     const ggml_tensor * ids  = mm->src[2];
     const int64_t n_used = ids->ne[0];
+    const int64_t n_tok  = ids->ne[1];
     return rp_mmv_type_ok(src0->type) && src0->view_src == nullptr && src0->ne[3] == 1 &&
            rp_weight_ok(src0) &&
-           src1->type == GGML_TYPE_F32 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+           src1->type == GGML_TYPE_F32 && src1->ne[2] == n_tok && src1->ne[3] == 1 &&
            (src1->ne[1] == 1 || src1->ne[1] == n_used) && ggml_is_contiguous(src1) &&
-           ids->ne[1] == 1 && ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) &&
-           mm->type == GGML_TYPE_F32 && ggml_is_contiguous(mm) && mm->ne[1] == n_used && mm->ne[2] == 1;
+           n_tok >= 1 && n_tok <= max_tok && ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) &&
+           mm->type == GGML_TYPE_F32 && ggml_is_contiguous(mm) && mm->ne[1] == n_used && mm->ne[2] == n_tok;
+}
+
+bool ggml_cuda_rp_q4_0_mmv_id_supported(const ggml_tensor * mm) {
+    return rp_mmv_id_ok(mm, 1);
+}
+
+bool ggml_cuda_rp_q4_0_mmv_id_mt_supported(const ggml_tensor * mm) {
+    static const int64_t max_tok = rp_q4_env("GGML_CUDA_RP_MMV_ID_MT", 8);
+    return rp_mmv_id_ok(mm, max_tok < 1 ? 1 : max_tok);
 }
 
 // Single-entry cache of the quantized activation, valid within one graph pass: k/v and gate/up read the same
@@ -712,10 +727,12 @@ void ggml_cuda_rp_q4_0_mmv_id(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int64_t ne00   = src0->ne[0];
     const int64_t ne01   = src0->ne[1];
     const int64_t n_used = ids->ne[0];
+    const int64_t n_tok  = ids->ne[1];
+    const int64_t ncols  = src1->ne[1] * n_tok;
     const ggml_type wt   = src0->type;
 
     ggml_cuda_pool_alloc<char> xown(ctx.pool());
-    char * xb = rp_quantize_src1(ctx, src1, ne00, src1->ne[1], xown);
+    char * xb = rp_quantize_src1(ctx, src1, ne00, ncols, xown);
 
     int lpr, u;
     if (wt == GGML_TYPE_Q8_0) {
@@ -736,18 +753,20 @@ void ggml_cuda_rp_q4_0_mmv_id(ggml_backend_cuda_context & ctx, const ggml_tensor
     idp.dst_s1        = (uint32_t) (mm->nb[1] / sizeof(float));
     idp.ne11          = (uint32_t) src1->ne[1];
     idp.ne01          = (uint32_t) ne01;
+    idp.n_used        = (uint32_t) ids->ne[0];
+    idp.ids_s1        = (uint32_t) (ids->nb[1] / sizeof(int32_t));
     const rp_q4_mats mats = {};
     const uint32_t waves = (ne01 + rows_per_wave - 1) / rows_per_wave;
     const int8_t * xq  = (const int8_t *) xb;
-    const half2  * xds = (const half2 *) (xb + src1->ne[1] * ne00);
+    const half2  * xds = (const half2 *) (xb + ncols * ne00);
     if (wt == GGML_TYPE_Q8_0) {
-        rp_mmv_launch<GGML_TYPE_Q8_0, true>(mats, idp, xq, xds, ne00, waves, (uint32_t) n_used, lpr, u, ctx.stream());
+        rp_mmv_launch<GGML_TYPE_Q8_0, true>(mats, idp, xq, xds, ne00, waves, (uint32_t) (n_used * n_tok), lpr, u, ctx.stream());
     } else if (wt == GGML_TYPE_Q4_K) {
-        rp_mmv_launch<GGML_TYPE_Q4_K, true>(mats, idp, xq, xds, ne00, waves, (uint32_t) n_used, lpr, u, ctx.stream());
+        rp_mmv_launch<GGML_TYPE_Q4_K, true>(mats, idp, xq, xds, ne00, waves, (uint32_t) (n_used * n_tok), lpr, u, ctx.stream());
     } else if (wt == GGML_TYPE_Q5_K) {
-        rp_mmv_launch<GGML_TYPE_Q5_K, true>(mats, idp, xq, xds, ne00, waves, (uint32_t) n_used, lpr, u, ctx.stream());
+        rp_mmv_launch<GGML_TYPE_Q5_K, true>(mats, idp, xq, xds, ne00, waves, (uint32_t) (n_used * n_tok), lpr, u, ctx.stream());
     } else {
-        rp_mmv_launch<GGML_TYPE_Q4_0, true>(mats, idp, xq, xds, ne00, waves, (uint32_t) n_used, lpr, u, ctx.stream());
+        rp_mmv_launch<GGML_TYPE_Q4_0, true>(mats, idp, xq, xds, ne00, waves, (uint32_t) (n_used * n_tok), lpr, u, ctx.stream());
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -856,6 +875,8 @@ void ggml_cuda_rp_mmv_glu_id(ggml_backend_cuda_context & ctx, const ggml_tensor 
     idp.dst_s1        = (uint32_t) (glu->nb[1] / sizeof(float));
     idp.ne11          = (uint32_t) src1->ne[1];
     idp.ne01          = (uint32_t) ne01;
+    idp.n_used        = (uint32_t) ids->ne[0];
+    idp.ids_s1        = (uint32_t) (ids->nb[1] / sizeof(int32_t));
     const rp_q4_mats mats = {};
     const uint32_t waves = (ne01 + rows_per_wave - 1) / rows_per_wave;
     const int8_t * xq  = (const int8_t *) xb;

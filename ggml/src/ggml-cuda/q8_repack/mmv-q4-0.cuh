@@ -18,6 +18,7 @@ void ggml_cuda_rp_q4_0_mmv_add(ggml_backend_cuda_context & ctx, const ggml_tenso
         ggml_tensor * out);
 // MUL_MAT_ID, one token, repacked Q4_0/Q8_0 experts
 bool ggml_cuda_rp_q4_0_mmv_id_supported(const ggml_tensor * mm);
+bool ggml_cuda_rp_q4_0_mmv_id_mt_supported(const ggml_tensor * mm);
 void ggml_cuda_rp_q4_0_mmv_id(ggml_backend_cuda_context & ctx, const ggml_tensor * mm);
 // glu = act(gate) * up in one launch (act 1 = SwiGLU, 2 = GeGLU tanh), gate/up as for ggml_cuda_rp_q4_0_mmv_multi
 bool ggml_cuda_rp_glu_enabled();

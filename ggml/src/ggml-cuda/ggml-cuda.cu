@@ -2465,7 +2465,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
-    if ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K) && ggml_cuda_rp_q4_0_mmv_id_supported(dst)) {
+    if ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K) && ggml_cuda_rp_q4_0_mmv_id_mt_supported(dst)) {
         ggml_cuda_rp_q4_0_mmv_id(ctx, dst);   // canonical Q4_K experts, no repack
         return false;
     }

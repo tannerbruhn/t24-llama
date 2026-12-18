@@ -15,7 +15,7 @@
 void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
         ggml_tensor * dst) {
-    if (ggml_cuda_rp_q4_0_mmv_id_supported(dst)) {
+    if (ggml_cuda_rp_q4_0_mmv_id_mt_supported(dst)) {
         ggml_cuda_rp_q4_0_mmv_id(ctx, dst);
         return;
     }
