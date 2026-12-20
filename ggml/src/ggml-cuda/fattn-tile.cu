@@ -63,6 +63,33 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor 
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
 
+#if defined(GGML_USE_HIP)
+    // GCN: native Q8_0 / Q4_0 KV tile path (dequantize in-register during LDS tile load) so GQA-grouped
+    // decode and small-batch verify read quantized KV caches directly with zero FP16 scratch conversion.
+    // Large prefill batches (Q->ne[1] > qkv_max_q) keep the 1x F16 conversion path which reuses F16 across all Q tiles.
+    static const bool qkv_tile = [] { const char * e = getenv("GGML_CUDA_FA_QKV_TILE"); return e == nullptr || atoi(e) != 0; }();
+    static const int qkv_max_q = [] { const char * e = getenv("GGML_CUDA_FA_QKV_TILE_MAX_Q"); return e ? atoi(e) : 8; }();
+    const ggml_tensor * Q = dst->src[0];
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    if (qkv_tile && GGML_CUDA_CC_IS_GCN(cc) && Q->ne[1] <= qkv_max_q && K->ne[0] == V->ne[0] &&
+            (K->ne[0] == 64 || K->ne[0] == 128 || K->ne[0] == 256)) {
+        if (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0) {
+            switch (K->ne[0]) {
+                case  64: ggml_cuda_flash_attn_ext_tile_case< 64,  64, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst); return;
+                case 128: ggml_cuda_flash_attn_ext_tile_case<128, 128, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst); return;
+                case 256: ggml_cuda_flash_attn_ext_tile_case<256, 256, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst); return;
+            }
+        }
+        if (K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0) {
+            switch (K->ne[0]) {
+                case  64: ggml_cuda_flash_attn_ext_tile_case< 64,  64, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst); return;
+                case 128: ggml_cuda_flash_attn_ext_tile_case<128, 128, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst); return;
+                case 256: ggml_cuda_flash_attn_ext_tile_case<256, 256, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst); return;
+            }
+        }
+    }
+#endif
+
     if constexpr (GGML_CUDA_FA_F16_F16) {
         if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) {
             ggml_cuda_flash_attn_ext_tile_switch_head_size<GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);

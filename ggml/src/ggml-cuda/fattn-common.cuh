@@ -931,6 +931,240 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
     }
 };
 
+#ifdef FAST_FP16_AVAILABLE
+static __device__ __forceinline__ half2 fattn_q8_u32_to_h2_lo(const uint32_t u, const half2 bias, const half2 dh2) {
+#if defined(GGML_USE_HIP)
+    const uint32_t h = ggml_hip_perm(0x64646464u, u, 0x04010400u);
+    return __hmul2(__hadd2(*reinterpret_cast<const half2 *>(&h), bias), dh2);
+#else
+    const int8_t q0 = (int8_t) ((u ^ 0x80808080u) & 0xFFu);
+    const int8_t q1 = (int8_t) (((u ^ 0x80808080u) >> 8) & 0xFFu);
+    GGML_UNUSED(bias);
+    return __hmul2(make_half2((float) q0, (float) q1), dh2);
+#endif
+}
+
+static __device__ __forceinline__ half2 fattn_q8_u32_to_h2_hi(const uint32_t u, const half2 bias, const half2 dh2) {
+#if defined(GGML_USE_HIP)
+    const uint32_t h = ggml_hip_perm(0x64646464u, u, 0x04030402u);
+    return __hmul2(__hadd2(*reinterpret_cast<const half2 *>(&h), bias), dh2);
+#else
+    const int8_t q2 = (int8_t) (((u ^ 0x80808080u) >> 16) & 0xFFu);
+    const int8_t q3 = (int8_t) (((u ^ 0x80808080u) >> 24) & 0xFFu);
+    GGML_UNUSED(bias);
+    return __hmul2(make_half2((float) q2, (float) q3), dh2);
+#endif
+}
+#endif // FAST_FP16_AVAILABLE
+
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool use_sparse, bool KV_indirection>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, use_sparse, KV_indirection, false, block_q8_0, half2> {
+    static __device__ __forceinline__ void load(
+            const block_q8_0 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
+            const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
+#ifdef FAST_FP16_AVAILABLE
+        static_assert(!use_sparse || KV_indirection, "use_sparse requires KV_indirection");
+        static_assert(J % QK8_0 == 0, "bad J for Q8_0 tile");
+        GGML_UNUSED(D2);
+        GGML_UNUSED(indices);
+
+        if constexpr (J == 0) {
+            GGML_UNUSED_VARS(KV, tile_KV, stride_KV, k_VKQ_0, i_sup);
+            return;
+        } else {
+        constexpr int nthreads       = nwarps * warp_size;
+        constexpr int chunks_per_row = J / 8; // 4 chunks per 32-element Q8_0 block (8 int8 -> 4 half2 = 16 B)
+        static_assert(nthreads % chunks_per_row == 0, "nthreads must divide chunks_per_row");
+        constexpr int rows_per_iter  = nthreads / chunks_per_row;
+        constexpr int n_iters        = (I + rows_per_iter - 1) / rows_per_iter;
+
+        const int tid     = threadIdx.y * warp_size + threadIdx.x;
+        const int i_local = tid / chunks_per_row;
+        const int c_total = tid % chunks_per_row;
+        const int b       = c_total >> 2;
+        const int c       = c_total & 3;
+
+        // Phase 1: issue all global loads back-to-back without divergent branches so HBM2 latency overlaps across rows.
+        uint2    q_raw[n_iters];
+        uint16_t d_raw[n_iters];
+        bool     row_ok[n_iters];
+#pragma unroll
+        for (int it = 0; it < n_iters; ++it) {
+            const int i = it * rows_per_iter + i_local;
+            if (it == n_iters - 1 && (I % rows_per_iter != 0) && i >= I) {
+                row_ok[it] = false;
+                continue;
+            }
+            int64_t i_KV = -1;
+            if constexpr (use_sparse) {
+                i_KV = i < i_sup ? indices[k_VKQ_0 + i] : -1;
+            } else if constexpr (oob_check) {
+                if (i < i_sup) {
+                    if constexpr (KV_indirection) {
+                        i_KV = indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i;
+                    } else {
+                        i_KV = k_VKQ_0 + i;
+                    }
+                }
+            } else {
+                if constexpr (KV_indirection) {
+                    i_KV = indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i;
+                } else {
+                    i_KV = k_VKQ_0 + i;
+                }
+            }
+            const bool valid = (!oob_check && !use_sparse) || i_KV >= 0;
+            row_ok[it] = valid;
+            const int64_t i_safe = valid ? i_KV : 0;
+            const block_q8_0 * blk = KV + i_safe * stride_KV + b;
+            ggml_cuda_memcpy_1<8, 2>(&q_raw[it], blk->qs + 8 * c);
+            d_raw[it] = *reinterpret_cast<const uint16_t *>(&blk->d);
+        }
+
+        // Phase 2: dequantize via v_perm_b32 FP16 magic bias (-1152.0) and write to LDS.
+        const half2 bias = make_half2(-1152.0f, -1152.0f);
+#pragma unroll
+        for (int it = 0; it < n_iters; ++it) {
+            const int i = it * rows_per_iter + i_local;
+            if (it == n_iters - 1 && (I % rows_per_iter != 0) && i >= I) {
+                continue;
+            }
+            const uint16_t dv = row_ok[it] ? d_raw[it] : (uint16_t) 0;
+            const half2 dh2 = __half2half2(*reinterpret_cast<const half *>(&dv));
+            const uint32_t u0 = q_raw[it].x ^ 0x80808080u;
+            const uint32_t u1 = q_raw[it].y ^ 0x80808080u;
+            __align__(16) half2 out[4];
+            out[0] = fattn_q8_u32_to_h2_lo(u0, bias, dh2);
+            out[1] = fattn_q8_u32_to_h2_hi(u0, bias, dh2);
+            out[2] = fattn_q8_u32_to_h2_lo(u1, bias, dh2);
+            out[3] = fattn_q8_u32_to_h2_hi(u1, bias, dh2);
+            ggml_cuda_memcpy_1<16>(tile_KV + i * stride_tile + c_total * 4, out);
+        }
+        }
+#else
+        GGML_UNUSED_VARS(KV, tile_KV, D2, stride_KV, k_VKQ_0, i_sup, indices);
+        NO_DEVICE_CODE;
+#endif // FAST_FP16_AVAILABLE
+    }
+};
+
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool use_sparse, bool KV_indirection>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, use_sparse, KV_indirection, false, block_q4_0, half2> {
+    static __device__ __forceinline__ void load(
+            const block_q4_0 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
+            const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
+#ifdef FAST_FP16_AVAILABLE
+        static_assert(!use_sparse || KV_indirection, "use_sparse requires KV_indirection");
+        static_assert(J % QK4_0 == 0, "bad J for Q4_0 tile");
+        GGML_UNUSED(D2);
+        GGML_UNUSED(indices);
+
+        if constexpr (J == 0) {
+            GGML_UNUSED_VARS(KV, tile_KV, stride_KV, k_VKQ_0, i_sup);
+            return;
+        } else {
+        constexpr int nthreads       = nwarps * warp_size;
+        constexpr int chunks_per_row = J / 16; // 2 chunks per 32-element Q4_0 block (8 B -> 16 nibbles = lo 8 + hi 8, zero redundant loads)
+        static_assert(nthreads % chunks_per_row == 0, "nthreads must divide chunks_per_row");
+        constexpr int rows_per_iter  = nthreads / chunks_per_row;
+        constexpr int n_iters        = (I + rows_per_iter - 1) / rows_per_iter;
+
+        const int tid     = threadIdx.y * warp_size + threadIdx.x;
+        const int i_local = tid / chunks_per_row;
+        const int c_total = tid % chunks_per_row;
+        const int b       = c_total >> 1;
+        const int h       = c_total & 1;
+
+        uint2    q_raw[n_iters];
+        uint16_t d_raw[n_iters];
+        bool     row_ok[n_iters];
+#pragma unroll
+        for (int it = 0; it < n_iters; ++it) {
+            const int i = it * rows_per_iter + i_local;
+            if (it == n_iters - 1 && (I % rows_per_iter != 0) && i >= I) {
+                row_ok[it] = false;
+                continue;
+            }
+            int64_t i_KV = -1;
+            if constexpr (use_sparse) {
+                i_KV = i < i_sup ? indices[k_VKQ_0 + i] : -1;
+            } else if constexpr (oob_check) {
+                if (i < i_sup) {
+                    if constexpr (KV_indirection) {
+                        i_KV = indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i;
+                    } else {
+                        i_KV = k_VKQ_0 + i;
+                    }
+                }
+            } else {
+                if constexpr (KV_indirection) {
+                    i_KV = indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i;
+                } else {
+                    i_KV = k_VKQ_0 + i;
+                }
+            }
+            const bool valid = (!oob_check && !use_sparse) || i_KV >= 0;
+            row_ok[it] = valid;
+            const int64_t i_safe = valid ? i_KV : 0;
+            const block_q4_0 * blk = KV + i_safe * stride_KV + b;
+            ggml_cuda_memcpy_1<8, 2>(&q_raw[it], blk->qs + h * 8);
+            d_raw[it] = *reinterpret_cast<const uint16_t *>(&blk->d);
+        }
+
+        const half2 bias = make_half2(-1032.0f, -1032.0f);
+#pragma unroll
+        for (int it = 0; it < n_iters; ++it) {
+            const int i = it * rows_per_iter + i_local;
+            if (it == n_iters - 1 && (I % rows_per_iter != 0) && i >= I) {
+                continue;
+            }
+            const uint16_t dv = row_ok[it] ? d_raw[it] : (uint16_t) 0;
+            const half2 dh2 = __half2half2(*reinterpret_cast<const half *>(&dv));
+            const uint32_t lo0 = q_raw[it].x & 0x0F0F0F0Fu;
+            const uint32_t lo1 = q_raw[it].y & 0x0F0F0F0Fu;
+            const uint32_t hi0 = (q_raw[it].x >> 4) & 0x0F0F0F0Fu;
+            const uint32_t hi1 = (q_raw[it].y >> 4) & 0x0F0F0F0Fu;
+            __align__(16) half2 out_lo[4];
+            __align__(16) half2 out_hi[4];
+            out_lo[0] = fattn_q8_u32_to_h2_lo(lo0, bias, dh2);
+            out_lo[1] = fattn_q8_u32_to_h2_hi(lo0, bias, dh2);
+            out_lo[2] = fattn_q8_u32_to_h2_lo(lo1, bias, dh2);
+            out_lo[3] = fattn_q8_u32_to_h2_hi(lo1, bias, dh2);
+            out_hi[0] = fattn_q8_u32_to_h2_lo(hi0, bias, dh2);
+            out_hi[1] = fattn_q8_u32_to_h2_hi(hi0, bias, dh2);
+            out_hi[2] = fattn_q8_u32_to_h2_lo(hi1, bias, dh2);
+            out_hi[3] = fattn_q8_u32_to_h2_hi(hi1, bias, dh2);
+            ggml_cuda_memcpy_1<16>(tile_KV + i * stride_tile + b * 16 + h * 4,     out_lo);
+            ggml_cuda_memcpy_1<16>(tile_KV + i * stride_tile + b * 16 + h * 4 + 8, out_hi);
+        }
+        }
+#else
+        GGML_UNUSED_VARS(KV, tile_KV, D2, stride_KV, k_VKQ_0, i_sup, indices);
+        NO_DEVICE_CODE;
+#endif // FAST_FP16_AVAILABLE
+    }
+};
+
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool use_sparse, bool KV_indirection>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, use_sparse, KV_indirection, false, block_q8_0, float> {
+    static __device__ __forceinline__ void load(
+            const block_q8_0 * const __restrict__ KV, float * const __restrict__ tile_KV, const int D2, const int stride_KV,
+            const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
+        GGML_UNUSED_VARS(KV, tile_KV, D2, stride_KV, k_VKQ_0, i_sup, indices);
+        NO_DEVICE_CODE;
+    }
+};
+
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool use_sparse, bool KV_indirection>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, use_sparse, KV_indirection, false, block_q4_0, float> {
+    static __device__ __forceinline__ void load(
+            const block_q4_0 * const __restrict__ KV, float * const __restrict__ tile_KV, const int D2, const int stride_KV,
+            const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
+        GGML_UNUSED_VARS(KV, tile_KV, D2, stride_KV, k_VKQ_0, i_sup, indices);
+        NO_DEVICE_CODE;
+    }
+};
+
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle, typename T_src, typename T_dst>
 static __device__ __forceinline__ void flash_attn_load_tile(
         const T_src * const __restrict__ KV, T_dst * const __restrict__ tile_KV, const int D2, const int stride_KV,
@@ -944,6 +1178,10 @@ template <ggml_type type>
 static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
     if constexpr (type == GGML_TYPE_F16) {
         return half2{};
+    } else if constexpr (type == GGML_TYPE_Q8_0) {
+        return block_q8_0{};
+    } else if constexpr (type == GGML_TYPE_Q4_0) {
+        return block_q4_0{};
     } else {
         static_assert(type == -1, "bad type");
     }

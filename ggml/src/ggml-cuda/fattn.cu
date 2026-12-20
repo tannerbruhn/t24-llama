@@ -641,6 +641,23 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
     }
 }
 
+static bool ggml_cuda_fattn_gcn_qkv_tile_ok(const int cc, const ggml_tensor * dst) {
+#if defined(GGML_USE_HIP)
+    static const bool qkv_tile = [] { const char * e = getenv("GGML_CUDA_FA_QKV_TILE"); return e == nullptr || atoi(e) != 0; }();
+    static const int qkv_max_q = [] { const char * e = getenv("GGML_CUDA_FA_QKV_TILE_MAX_Q"); return e ? atoi(e) : 8; }();
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    return qkv_tile && GGML_CUDA_CC_IS_GCN(cc) && Q->ne[1] <= qkv_max_q && K->ne[0] == V->ne[0] &&
+        (K->ne[0] == 64 || K->ne[0] == 128 || K->ne[0] == 256) &&
+        ((K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0) ||
+         (K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0));
+#else
+    GGML_UNUSED_VARS(cc, dst);
+    return false;
+#endif
+}
+
 static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
 #ifndef FLASH_ATTN_AVAILABLE
     GGML_UNUSED(device); GGML_UNUSED(dst);
@@ -871,7 +888,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // If there are no tensor cores available, use the generic tile kernel:
     if (can_use_vector_kernel) {
-        if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
+        if ((!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) || ggml_cuda_fattn_gcn_qkv_tile_ok(cc, dst)) {
             if (Q->ne[1] == 1) {
                 if (!gqa_opt_applies) {
                     return BEST_FATTN_KERNEL_VEC;
@@ -902,7 +919,13 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     bool need_f16_V = false;
 
     switch (kernel) {
-        case BEST_FATTN_KERNEL_TILE:
+        case BEST_FATTN_KERNEL_TILE: {
+            const int cc = ggml_cuda_info().devices[device].cc;
+            if (!ggml_cuda_fattn_gcn_qkv_tile_ok(cc, dst)) {
+                need_f16_K = true;
+                need_f16_V = true;
+            }
+        } break;
         case BEST_FATTN_KERNEL_MMA_F16:
             need_f16_K = true;
             need_f16_V = true;
