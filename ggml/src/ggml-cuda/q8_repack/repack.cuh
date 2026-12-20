@@ -30,7 +30,7 @@ inline bool ggml_cuda_w4row_gemm(ggml_backend_cuda_context &, const ggml_tensor 
     return false;
 }
 
-inline void ggml_cuda_w4row_purge(const void *, size_t) {
+inline void ggml_cuda_w4row_purge(int, const void *, size_t) {
 }
 
 inline void ggml_cuda_repack_set_tensor_async(
@@ -98,7 +98,7 @@ bool ggml_cuda_repack_is_rowscale(const ggml_tensor * t);
 bool ggml_cuda_w4row_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const uint8_t * w,
     const ggml_tensor * src1, ggml_tensor * dst);
 // Frees the W4-row GEMM's weight copies that belong to a freed buffer.
-void ggml_cuda_w4row_purge(const void * base, size_t size);
+void ggml_cuda_w4row_purge(int device, const void * base, size_t size);
 
 // Async-upload path: canonical chunks stage into per-device scratch and the
 // device-side repack kernel runs when the tensor completes. The scratch is

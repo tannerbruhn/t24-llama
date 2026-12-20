@@ -3136,6 +3136,51 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+#if defined(GGML_USE_HIP)
+    // ROCm: small pageable hipMemcpyAsync calls can race ahead of a replayed hipGraphLaunch on the same stream.
+    // Stage <= 64 KiB host inputs through a per-device pinned ring so H2D stays strictly stream-ordered.
+    static const bool stage_on = [] {
+        const char * e = getenv("GGML_CUDA_PINNED_STAGE");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    constexpr size_t STAGE_MAX  = 65536;
+    constexpr size_t STAGE_RING = 4 * 1024 * 1024;
+    if (stage_on && size > 0 && size <= STAGE_MAX) {
+        struct hip_stage_ring {
+            std::mutex mtx;
+            char *     buf = nullptr;
+            size_t     pos = 0;
+            bool       failed = false;
+        };
+        static hip_stage_ring rings[GGML_CUDA_MAX_DEVICES];
+        hip_stage_ring & r = rings[cuda_ctx->device];
+        std::lock_guard<std::mutex> lock(r.mtx);
+        if (r.buf == nullptr && !r.failed) {
+            hipStreamCaptureStatus cst = hipStreamCaptureStatusNone;
+            const bool capturing = hipStreamIsCapturing(cuda_ctx->stream(), &cst) == hipSuccess && cst != hipStreamCaptureStatusNone;
+            if (!capturing) {
+                ggml_cuda_set_device(cuda_ctx->device);
+                if (hipHostMalloc((void **) &r.buf, STAGE_RING, hipHostMallocDefault) != hipSuccess) {
+                    (void) hipGetLastError();
+                    r.buf = nullptr;
+                    r.failed = true;
+                }
+            }
+        }
+        if (r.buf != nullptr) {
+            const size_t aligned = (size + 63u) & ~(size_t) 63u;
+            if (r.pos + aligned > STAGE_RING) {
+                r.pos = 0;
+            }
+            char * dst_host = r.buf + r.pos;
+            r.pos += aligned;
+            memcpy(dst_host, data, size);
+            CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, dst_host, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+            return;
+        }
+    }
+#endif
+
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
 }
 
@@ -3825,7 +3870,9 @@ static void ggml_cuda_graph_group_mul_mats(ggml_cgraph * cgraph) {
 static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
-    ggml_cuda_graph_group_mul_mats(cgraph);
+    if (GGML_CUDA_CC_IS_GCN(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+        ggml_cuda_graph_group_mul_mats(cgraph);
+    }
 
     if (!ggml_cuda_fusion_disabled()) {
         // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.

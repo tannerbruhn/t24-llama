@@ -47,7 +47,11 @@ static __global__ void __launch_bounds__(BS) rp_rms_norm_mul_q(const float * __r
         float amax = fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w)));
 #pragma unroll
         for (int o = 4; o > 0; o >>= 1) {
+#ifdef GGML_USE_HIP
             amax = fmaxf(amax, __shfl_xor(amax, o, 8));
+#else
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, o, 8));
+#endif
         }
         const float d = amax / 127.0f;
         char4 qv;
@@ -58,7 +62,11 @@ static __global__ void __launch_bounds__(BS) rp_rms_norm_mul_q(const float * __r
         int sq = (int) qv.x + (int) qv.y + (int) qv.z + (int) qv.w;
 #pragma unroll
         for (int o = 4; o > 0; o >>= 1) {
+#ifdef GGML_USE_HIP
             sq += __shfl_xor(sq, o, 8);
+#else
+            sq += __shfl_xor_sync(0xffffffff, sq, o, 8);
+#endif
         }
         if (active) {
             ((char4 *) q)[i] = qv;

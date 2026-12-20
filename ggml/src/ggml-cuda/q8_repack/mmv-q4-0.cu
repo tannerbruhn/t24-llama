@@ -34,14 +34,22 @@ static __global__ void rp_q4_0_quantize_x(const float * __restrict__ x, int8_t *
     float amax = fabsf(v);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
+#ifdef GGML_USE_HIP
         amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+#else
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, o, 32));
+#endif
     }
     const float d  = amax / 127.0f;
     const int   qv = amax == 0.0f ? 0 : (int) roundf(v / d);
     int sq = qv;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
+#ifdef GGML_USE_HIP
         sq += __shfl_xor(sq, o, 32);
+#else
+        sq += __shfl_xor_sync(0xffffffff, sq, o, 32);
+#endif
     }
     if (i < ne) {
         q[i] = (int8_t) qv;
@@ -528,8 +536,13 @@ struct rp_q4_xcache {
 static rp_q4_xcache g_rp_q4_xcache[GGML_CUDA_MAX_DEVICES];
 
 static bool rp_q4_capturing(cudaStream_t stream) {
+#if defined(GGML_USE_HIP)
     hipStreamCaptureStatus st = hipStreamCaptureStatusNone;
     return hipStreamIsCapturing(stream, &st) == hipSuccess && st != hipStreamCaptureStatusNone;
+#else
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    return cudaStreamIsCapturing(stream, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone;
+#endif
 }
 
 // quantize ncols contiguous columns of src1 (or reuse them from earlier in this pass); returns the plane base:
@@ -1168,14 +1181,22 @@ static __global__ void rp_swiglu_q(const float * __restrict__ x, const float * _
     float amax = fabsf(v);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
+#ifdef GGML_USE_HIP
         amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+#else
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, o, 32));
+#endif
     }
     const float d  = amax / 127.0f;
     const int   qv = amax == 0.0f ? 0 : (int) roundf(v / d);
     int sq = qv;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
+#ifdef GGML_USE_HIP
         sq += __shfl_xor(sq, o, 32);
+#else
+        sq += __shfl_xor_sync(0xffffffff, sq, o, 32);
+#endif
     }
     if (i < ne) {
         dst[i] = v;

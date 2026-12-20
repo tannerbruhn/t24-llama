@@ -1072,10 +1072,8 @@ static __global__ void __launch_bounds__(D) rms_norm_mul_rope_qkv_f32(const rnr_
     const float xi    = x[tid];
     const float ss    = block_reduce<block_reduce_method::SUM, D>(xi * xi, s_sum);
     const float scale = rsqrtf(ss / D + (isq ? a.eps_q : a.eps_k));
-    if (tid >= D / 2) {
-        return;
-    }
 
+    // Read all x elements before any thread writes dq (safe even if dq aliases xq across warps/waves).
     const int i0 = 2 * tid;
     int ix0 = i0;
     int ix1 = i0 + 1;
@@ -1083,8 +1081,16 @@ static __global__ void __launch_bounds__(D) rms_norm_mul_rope_qkv_f32(const rnr_
         ix0 = i0 / 2;
         ix1 = i0 / 2 + n_dims / 2;
     }
-    const float x0 = scale * x[ix0] * w[ix0];
-    const float x1 = scale * x[ix1] * w[ix1];
+    float x0 = 0.0f;
+    float x1 = 0.0f;
+    if (tid < D / 2) {
+        x0 = scale * x[ix0] * w[ix0];
+        x1 = scale * x[ix1] * w[ix1];
+    }
+    __syncthreads();
+    if (tid >= D / 2) {
+        return;
+    }
 
     float o0 = x0;
     float o1 = x1;
@@ -1119,12 +1125,15 @@ bool ggml_cuda_op_rms_norm_mul_rope_qkv(ggml_backend_cuda_context & ctx,
     const int D = (int) xq->ne[0];
 
     // one token, f32 activations, f16 caches, same rope on q and k
-    if (D != 128 || xk->ne[0] != D || xq->ne[2] != 1 || xq->ne[3] != 1 || xk->ne[2] != 1 || xk->ne[3] != 1 ||
+    if ((D != 128 && D != 256) || xk->ne[0] != D || xq->ne[2] != 1 || xq->ne[3] != 1 || xk->ne[2] != 1 || xk->ne[3] != 1 ||
             xq->type != GGML_TYPE_F32 || xk->type != GGML_TYPE_F32 || xv->type != GGML_TYPE_F32 ||
             xq->nb[0] != sizeof(float) || xk->nb[0] != sizeof(float) || !ggml_is_contiguous(xv) ||
             ggml_nelements(wq) != D || ggml_nelements(wk) != D || !ggml_is_contiguous(wq) || !ggml_is_contiguous(wk) ||
             q_rope->nb[0] != sizeof(float) || q_rope->ne[1] != xq->ne[1] ||
             k_set_rows->type != GGML_TYPE_F16 || v_set_rows->type != GGML_TYPE_F16 ||
+            k_set_rows->nb[0] != sizeof(half) || v_set_rows->nb[0] != sizeof(half) ||
+            k_set_rows->ne[0] != D * xk->ne[1] || k_set_rows->ne[2] != 1 || k_set_rows->ne[3] != 1 ||
+            v_set_rows->ne[0] != ggml_nelements(xv) || v_set_rows->ne[2] != 1 || v_set_rows->ne[3] != 1 ||
             k_set_rows->src[1]->type != GGML_TYPE_I64 || v_set_rows->src[1]->type != GGML_TYPE_I64 ||
             ggml_nelements(k_set_rows->src[1]) != 1 || ggml_nelements(v_set_rows->src[1]) != 1 ||
             ggml_nelements(k_set_rows->src[0]) != D * xk->ne[1] || k_set_rows->src[0]->nb[0] != sizeof(float) ||
@@ -1177,12 +1186,22 @@ bool ggml_cuda_op_rms_norm_mul_rope_qkv(ggml_backend_cuda_context & ctx,
     const float * freq_factors = q_rope->src[2] ? (const float *) q_rope->src[2]->data : nullptr;
     const int nblk = a.nq + a.nk + (a.nv + D - 1) / D;
     cudaStream_t stream = ctx.stream();
-    if (freq_factors) {
-        rms_norm_mul_rope_qkv_f32<128, true><<<nblk, 128, 0, stream>>>(a, n_dims, pos, freq_scale, ext_factor,
-            attn_factor, corr_dims, theta_scale, freq_factors, is_neox);
+    if (D == 128) {
+        if (freq_factors) {
+            rms_norm_mul_rope_qkv_f32<128, true><<<nblk, 128, 0, stream>>>(a, n_dims, pos, freq_scale, ext_factor,
+                attn_factor, corr_dims, theta_scale, freq_factors, is_neox);
+        } else {
+            rms_norm_mul_rope_qkv_f32<128, false><<<nblk, 128, 0, stream>>>(a, n_dims, pos, freq_scale, ext_factor,
+                attn_factor, corr_dims, theta_scale, freq_factors, is_neox);
+        }
     } else {
-        rms_norm_mul_rope_qkv_f32<128, false><<<nblk, 128, 0, stream>>>(a, n_dims, pos, freq_scale, ext_factor,
-            attn_factor, corr_dims, theta_scale, freq_factors, is_neox);
+        if (freq_factors) {
+            rms_norm_mul_rope_qkv_f32<256, true><<<nblk, 256, 0, stream>>>(a, n_dims, pos, freq_scale, ext_factor,
+                attn_factor, corr_dims, theta_scale, freq_factors, is_neox);
+        } else {
+            rms_norm_mul_rope_qkv_f32<256, false><<<nblk, 256, 0, stream>>>(a, n_dims, pos, freq_scale, ext_factor,
+                attn_factor, corr_dims, theta_scale, freq_factors, is_neox);
+        }
     }
     CUDA_CHECK(cudaGetLastError());
     return true;

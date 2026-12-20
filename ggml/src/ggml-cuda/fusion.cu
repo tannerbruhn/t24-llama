@@ -2913,7 +2913,8 @@ static int ggml_cuda_try_fuse_rp_q4_multi(ggml_backend_cuda_context * cuda_ctx, 
 // GGML_CUDA_QKV_ROPE=0 turns it off.
 static int ggml_cuda_try_fuse_rms_norm_mul_rope_qkv(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     static const bool on = [] { const char * e = getenv("GGML_CUDA_QKV_ROPE"); return e == nullptr || atoi(e) != 0; }();
-    if (!on || !cuda_ctx->stream_context().concurrent_events.empty() || cgraph->nodes[i]->op != GGML_OP_RMS_NORM ||
+    if (!on || !GGML_CUDA_CC_IS_GCN(ggml_cuda_info().devices[cuda_ctx->device].cc) ||
+            !cuda_ctx->stream_context().concurrent_events.empty() || cgraph->nodes[i]->op != GGML_OP_RMS_NORM ||
             !ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE }, {})) {
         return 0;
     }

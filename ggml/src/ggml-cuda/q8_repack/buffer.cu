@@ -84,7 +84,7 @@ struct rowscale_scan {
 };
 static std::mutex                               s_rs_mutex;
 static std::map<const ggml_tensor *, rowscale_scan> s_rs_scan;   // in progress
-static std::map<const void *, int64_t>          s_rowscale;    // device address -> ne1 (rows)
+static std::map<std::pair<int, const void *>, int64_t> s_rowscale; // (device, device address) -> ne1 (rows)
 
 static bool rowscale_enabled() {
     static const bool on = [] {
@@ -94,14 +94,14 @@ static bool rowscale_enabled() {
     return on;
 }
 
-static void rowscale_feed(const ggml_tensor * t, const uint8_t * data, size_t offset, size_t size) {
+static void rowscale_feed(int device, const ggml_tensor * t, const uint8_t * data, size_t offset, size_t size) {
     if (t->type != GGML_TYPE_Q4_0 || !rowscale_enabled()) {
         return;
     }
     std::lock_guard<std::mutex> lock(s_rs_mutex);
     if (offset == 0) {
         s_rs_scan[t] = rowscale_scan();
-        s_rowscale.erase(t->data);
+        s_rowscale.erase({device, t->data});
     }
     auto it = s_rs_scan.find(t);
     if (it == s_rs_scan.end()) {
@@ -134,7 +134,7 @@ static void rowscale_feed(const ggml_tensor * t, const uint8_t * data, size_t of
     s.pos = end;
     if (s.pos == ggml_nbytes(t)) {
         if (s.ok) {
-            s_rowscale[t->data] = t->ne[1] * t->ne[2];
+            s_rowscale[{device, t->data}] = t->ne[1] * t->ne[2];
             static bool s_said = false;
             if (!s_said) {
                 s_said = true;
@@ -145,21 +145,23 @@ static void rowscale_feed(const ggml_tensor * t, const uint8_t * data, size_t of
     }
 }
 
-static void rowscale_purge(const void * base, size_t size) {
+static void rowscale_purge(int device, const void * base, size_t size) {
     std::lock_guard<std::mutex> lock(s_rs_mutex);
     const char * lo = (const char *) base;
     for (auto it = s_rowscale.begin(); it != s_rowscale.end();) {
-        const char * a = (const char *) it->first;
-        it = (a >= lo && a < lo + size) ? s_rowscale.erase(it) : std::next(it);
+        const char * a = (const char *) it->first.second;
+        it = (it->first.first == device && a >= lo && a < lo + size) ? s_rowscale.erase(it) : std::next(it);
     }
 }
 
 bool ggml_cuda_repack_is_rowscale(const ggml_tensor * t) {
-    if (t->type != GGML_TYPE_Q4_0 || t->view_src != nullptr || !rowscale_enabled()) {
+    if (t->type != GGML_TYPE_Q4_0 || t->view_src != nullptr || !rowscale_enabled() ||
+            t->buffer == nullptr || !ggml_backend_buft_is_cuda_repack(t->buffer->buft)) {
         return false;
     }
+    const int device = ((ggml_backend_cuda_repack_buffer_type_context *) t->buffer->buft->context)->device;
     std::lock_guard<std::mutex> lock(s_rs_mutex);
-    auto it = s_rowscale.find(t->data);
+    auto it = s_rowscale.find({device, t->data});
     return it != s_rowscale.end() && it->second == t->ne[1] * t->ne[2];
 }
 
@@ -178,7 +180,7 @@ static void repack_and_upload(ggml_backend_buffer_t buffer, ggml_tensor * tensor
     const size_t need       = dst_stride * ne2;
 
     repack_witness(tensor, ctx->device);
-    rowscale_feed(tensor, src, 0, ggml_nbytes(tensor));
+    rowscale_feed(ctx->device, tensor, src, 0, ggml_nbytes(tensor));
     // Pinned double-buffered upload scratch per device: repack into one slot,
     // launch the H2D asynchronously on a dedicated stream, and only wait when
     // the slot comes around again. Hides the upload behind the next tensor's
@@ -621,7 +623,7 @@ void ggml_cuda_repack_set_tensor_async(int device, cudaStream_t stream,
         repack_witness(tensor, device);
     }
     GGML_ASSERT(offset + size <= total);
-    rowscale_feed(tensor, (const uint8_t *) data, offset, size);
+    rowscale_feed(device, tensor, (const uint8_t *) data, offset, size);
     CUDA_CHECK(cudaMemcpyAsync(st.scratch + offset, data, size, cudaMemcpyHostToDevice, stream));
     st.received += size;
 
@@ -848,9 +850,9 @@ static void ggml_backend_cuda_repack_buffer_free_buffer(ggml_backend_buffer_t bu
         (ggml_backend_cuda_repack_buffer_type_context *) buffer->buft->context;
     repack_view_cache_purge(ctx->device, ggml_backend_buffer_get_base(buffer),
         ggml_backend_buffer_get_size(buffer));
-    rowscale_purge(ggml_backend_buffer_get_base(buffer), ggml_backend_buffer_get_size(buffer));
+    rowscale_purge(ctx->device, ggml_backend_buffer_get_base(buffer), ggml_backend_buffer_get_size(buffer));
     ggml_cuda_set_device(ctx->device);
-    ggml_cuda_w4row_purge(ggml_backend_buffer_get_base(buffer), ggml_backend_buffer_get_size(buffer));
+    ggml_cuda_w4row_purge(ctx->device, ggml_backend_buffer_get_base(buffer), ggml_backend_buffer_get_size(buffer));
     if (s_cuda_free_buffer != nullptr) {
         s_cuda_free_buffer(buffer);
     }

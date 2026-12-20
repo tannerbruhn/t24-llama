@@ -27,6 +27,7 @@
 #include <mutex>
 #include <map>
 #include <string>
+#include <tuple>
 #include <vector>
 
 struct w4row_cfg {
@@ -273,15 +274,15 @@ static __global__ void w4row_interleave(const uint8_t * __restrict__ w, uint4 * 
 // Interleaved weight copies (one per weight tensor and row grouping RI), made on first use: about the size of the
 // tensor's nibbles again. Freed with the weight buffer (ggml_cuda_w4row_purge), so a later model at the same
 // address never sees a stale copy.
-static std::mutex                                         s_il_mutex;
-static std::map<std::pair<const void *, int>, uint4 *>   s_il_cache;
+static std::mutex                                              s_il_mutex;
+static std::map<std::tuple<int, const void *, int>, uint4 *>   s_il_cache;
 
-void ggml_cuda_w4row_purge(const void * base, size_t size) {
+void ggml_cuda_w4row_purge(int device, const void * base, size_t size) {
     std::lock_guard<std::mutex> lock(s_il_mutex);
     const char * lo = (const char *) base;
     for (auto it = s_il_cache.begin(); it != s_il_cache.end();) {
-        const char * a = (const char *) it->first.first;
-        if (a >= lo && a < lo + size) {
+        const char * a = (const char *) std::get<1>(it->first);
+        if (std::get<0>(it->first) == device && a >= lo && a < lo + size) {
             CUDA_CHECK(cudaFree(it->second));
             it = s_il_cache.erase(it);
         } else {
@@ -289,10 +290,11 @@ void ggml_cuda_w4row_purge(const void * base, size_t size) {
         }
     }
 }
-static const uint4 * w4row_il_get(const uint8_t * w, const int ri, const int64_t ne0, const int64_t ne1, cudaStream_t stream) {
+static const uint4 * w4row_il_get(int device, const uint8_t * w, const int ri, const int64_t ne0, const int64_t ne1, cudaStream_t stream) {
     std::lock_guard<std::mutex> lock(s_il_mutex);
     auto & cache = s_il_cache;
-    auto it = cache.find({w, ri});
+    const auto key = std::make_tuple(device, (const void *) w, ri);
+    auto it = cache.find(key);
     if (it != cache.end()) {
         return it->second;
     }
@@ -316,7 +318,7 @@ static const uint4 * w4row_il_get(const uint8_t * w, const int ri, const int64_t
         default: GGML_ABORT("w4row: bad RI");
     }
     CUDA_CHECK(cudaGetLastError());
-    cache[{w, ri}] = d;
+    cache[key] = d;
     return d;
 }
 
@@ -324,7 +326,7 @@ template <int BITS, int RI, int TJ>
 static bool w4row_launch(ggml_backend_cuda_context & ctx, const uint8_t * w, const float * x, const int64_t s11,
         float * y, const int64_t ne00, const int64_t ne01, const int64_t ne11, const uint32_t dst_s1, const float clip) {
     cudaStream_t stream = ctx.stream();
-    const uint4 * wil = w4row_il_get(w, RI, ne00, ne01, stream);
+    const uint4 * wil = w4row_il_get(ctx.device, w, RI, ne00, ne01, stream);
     if (wil == nullptr) {
         return false;
     }
