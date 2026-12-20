@@ -2682,7 +2682,8 @@ static int ggml_cuda_try_fuse_rp_glu(ggml_backend_cuda_context * cuda_ctx, ggml_
     if (a->op != GGML_OP_MUL_MAT || b->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU) {
         return 0;
     }
-    if (!ggml_cuda_rp_q4_0_mmv_supported(a) || !ggml_cuda_rp_q4_0_mmv_supported(b) || a->src[1] != b->src[1] || a->src[1]->ne[1] != 1 || a->src[0]->type == GGML_TYPE_Q4_K || a->src[0]->type == GGML_TYPE_Q5_K ||
+    if (!ggml_cuda_rp_q4_0_mmv_supported(a) || !ggml_cuda_rp_q4_0_mmv_supported(b) || a->src[1] != b->src[1] || a->src[1]->ne[1] != 1 ||
+            (a->src[0]->type != GGML_TYPE_Q4_0 && a->src[0]->type != GGML_TYPE_Q8_0 && a->src[0]->type != GGML_TYPE_IQ4_NL) ||
             ggml_get_src_scale(a, 0) != nullptr || ggml_get_src_scale(b, 0) != nullptr ||
             a->src[0]->type != b->src[0]->type || !ggml_are_same_shape(a->src[0], b->src[0])) {
         return 0;
@@ -2723,7 +2724,7 @@ static int ggml_cuda_try_fuse_rp_glu_id(ggml_backend_cuda_context * cuda_ctx, gg
         return 0;
     }
     const ggml_type wt = a->src[0]->type;
-    if ((wt != GGML_TYPE_Q4_0 && wt != GGML_TYPE_Q8_0) || b->src[0]->type != wt ||
+    if ((wt != GGML_TYPE_Q4_0 && wt != GGML_TYPE_Q8_0 && wt != GGML_TYPE_IQ4_NL) || b->src[0]->type != wt ||
             !ggml_cuda_rp_q4_0_mmv_id_supported(a) || !ggml_cuda_rp_q4_0_mmv_id_supported(b) ||
             a->src[1] != b->src[1] || a->src[2] != b->src[2] || !ggml_are_same_shape(a->src[0], b->src[0]) ||
             ggml_get_src_scale(a, 0) != nullptr || ggml_get_src_scale(b, 0) != nullptr) {
@@ -2759,7 +2760,7 @@ static int ggml_cuda_try_fuse_rp_down_red(ggml_backend_cuda_context * cuda_ctx, 
         return 0;
     }
     const ggml_tensor * mm = cgraph->nodes[i];
-    if (mm->op != GGML_OP_MUL_MAT_ID || mm->src[0]->type != GGML_TYPE_Q4_0 || !ggml_cuda_rp_q4_0_mmv_id_supported(mm) ||
+    if (mm->op != GGML_OP_MUL_MAT_ID || (mm->src[0]->type != GGML_TYPE_Q4_0 && mm->src[0]->type != GGML_TYPE_IQ4_NL) || !ggml_cuda_rp_q4_0_mmv_id_supported(mm) ||
             mm->src[2]->ne[0] > 8 || mm->src[1]->ne[1] != mm->src[2]->ne[0] || ggml_get_src_scale(mm, 0) != nullptr) {
         return 0;
     }

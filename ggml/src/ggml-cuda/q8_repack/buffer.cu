@@ -345,6 +345,33 @@ static __global__ void repack_iq4nl_kernel(
     }
 }
 
+// Device-side Q4_1 repack: canonical block_q4_1 (20 B: half2 dm, 16 nibble bytes) to de-aliased nibble rows + half2 {d, m} plane.
+static __global__ void repack_q41_kernel(
+        const uint8_t * __restrict__ src, uint8_t * __restrict__ dst,
+        const int64_t ne1, const int64_t n_blocks, const int64_t qs_str,
+        const int64_t qs_len, const int64_t src_stride, const int64_t dst_stride,
+        const int64_t total) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+         i < total; i += (int64_t) gridDim.x * blockDim.x) {
+        const int64_t blk = i % n_blocks;
+        const int64_t row = (i / n_blocks) % ne1;
+        const int64_t e   = i / (n_blocks * ne1);
+
+        uint8_t * d_qs = dst + e * dst_stride + row * qs_str + blk * 16;
+        uint8_t * d_dm = dst + e * dst_stride + qs_len + (row * n_blocks + blk) * 4;
+
+        const uint8_t * sb = src + e * src_stride + (row * n_blocks + blk) * 20;
+#pragma unroll
+        for (int k = 0; k < 16; k++) {
+            d_qs[k] = sb[4 + k];
+        }
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            d_dm[k] = sb[k];
+        }
+    }
+}
+
 // Device-side NVFP4 repack, one thread per 32-value group: canonical block_nvfp4 (36 B: 4 UE4M3 scales, 32 nibble bytes) to the paired nibble row and two f16 scales.
 static __global__ void repack_nvfp4_kernel(
         const uint8_t * __restrict__ src, uint8_t * __restrict__ dst,
@@ -652,6 +679,11 @@ void ggml_cuda_repack_set_tensor_async(int device, cudaStream_t stream,
             case GGML_TYPE_IQ4_NL:
             case GGML_TYPE_Q4_0:   // byte-identical block layout
                 repack_iq4nl_kernel<<<grid, block, 0, stream>>>(
+                    st.scratch, (uint8_t *) tensor->data, ne1, n_blocks, qs_str,
+                    ne1 * qs_str, (int64_t) src_str, (int64_t) dst_str, n_out);
+                break;
+            case GGML_TYPE_Q4_1:
+                repack_q41_kernel<<<grid, block, 0, stream>>>(
                     st.scratch, (uint8_t *) tensor->data, ne1, n_blocks, qs_str,
                     ne1 * qs_str, (int64_t) src_str, (int64_t) dst_str, n_out);
                 break;

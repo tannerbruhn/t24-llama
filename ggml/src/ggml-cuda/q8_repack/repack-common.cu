@@ -38,7 +38,7 @@ static bool repack_type_enabled(ggml_type type) {
             return std::string();
         }
         const char * env = getenv("GGML_CUDA_REPACK_TYPES");
-        return "," + std::string(env ? env : "q8_0,q4_0,q6_K") + ",";
+        return "," + std::string(env ? env : "q8_0,q4_0,q4_1,iq4_nl,q6_K") + ",";
     }();
     return !types.empty() && types.find("," + std::string(ggml_type_name(type)) + ",") != std::string::npos;
 }
@@ -54,7 +54,8 @@ bool ggml_cuda_repack_tensor_supported(const ggml_tensor * t) {
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_MXFP4:
         case GGML_TYPE_IQ4_NL:
-        case GGML_TYPE_Q4_0: {
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1: {
             return t->ne[0] % 32 == 0;
         }
         case GGML_TYPE_NVFP4: {
@@ -184,6 +185,23 @@ void repack_iq4nl_host(const block_iq4_nl * blocks, uint8_t * dst, const int64_t
             const block_iq4_nl * b = &blocks[row * n_blocks + blk];
             memcpy(dst + (size_t) row * qs_str + (size_t) blk * 16, b->qs, 16);
             memcpy(dst + qs_len + (size_t)(row * n_blocks + blk) * 2, &b->d, 2);
+        }
+    }
+}
+
+void repack_q41_host(const block_q4_1 * blocks, uint8_t * dst, const int64_t ne0, const int64_t ne1) {
+    GGML_ASSERT(ne0 % 32 == 0);
+    const int64_t n_blocks = ne0 / 32;
+    const int64_t qs_str   = repack_qs_row_stride(GGML_TYPE_Q4_1, ne0);
+    const size_t  qs_len   = (size_t) ne1 * qs_str;
+
+    memset(dst, 0, qs_len + (size_t) ne1 * n_blocks * 4);
+
+    for (int64_t row = 0; row < ne1; row++) {
+        for (int64_t blk = 0; blk < n_blocks; blk++) {
+            const block_q4_1 * b = &blocks[row * n_blocks + blk];
+            memcpy(dst + (size_t) row * qs_str + (size_t) blk * 16, b->qs, 16);
+            memcpy(dst + qs_len + (size_t)(row * n_blocks + blk) * 4, &b->dm, 4);
         }
     }
 }
@@ -417,6 +435,9 @@ void repack_host(ggml_type type, const void * blocks, uint8_t * dst, const int64
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_Q4_0:   // byte-identical block layout
             repack_iq4nl_host((const block_iq4_nl *) blocks, dst, ne0, ne1);
+            break;
+        case GGML_TYPE_Q4_1:
+            repack_q41_host((const block_q4_1 *) blocks, dst, ne0, ne1);
             break;
         case GGML_TYPE_NVFP4:
             repack_nvfp4_host((const block_nvfp4 *) blocks, dst, ne0, ne1);

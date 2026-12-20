@@ -48,12 +48,12 @@ static __host__ __device__ inline ggml_type ggml_cuda_repack_store_type(const gg
 template <typename T>
 static __host__ __device__ inline T repack_qs_row_stride(ggml_type type, const T ne0) {
     type = ggml_cuda_repack_store_type(type);
-    return repack_qs_stride((type == GGML_TYPE_MXFP4 || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q4_0 || type == GGML_TYPE_NVFP4 || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q5_0) ? ne0 / 2 : ne0);
+    return repack_qs_stride((type == GGML_TYPE_MXFP4 || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_1 || type == GGML_TYPE_NVFP4 || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q5_0) ? ne0 / 2 : ne0);
 }
 template <typename T>
 static __host__ __device__ inline T repack_scale_row_bytes(ggml_type type, const T ne0) {
     type = ggml_cuda_repack_store_type(type);
-    return (ne0 / 32) * (type == GGML_TYPE_MXFP4 ? 1 : type == GGML_TYPE_NVFP4 ? 4 : 2);
+    return (ne0 / 32) * (type == GGML_TYPE_MXFP4 ? 1 : (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_Q4_1) ? 4 : 2);
 }
 
 static inline size_t repack_gcn_nbytes(const ggml_type type, const int64_t ne0, const int64_t ne1) {
@@ -72,6 +72,9 @@ static inline size_t repack_gcn_nbytes(const ggml_type type, const int64_t ne0, 
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_Q4_0:
             return (size_t) ne1 * ((size_t) repack_qs_stride(ne0 / 2) + (size_t)(ne0 / 32) * 2);
+        // Q4_1: de-aliased nibble rows [16 B/32] + half2 {d, m} plane [4 B/32]: canonical 20 B/block = 5.0 bpw, lossless.
+        case GGML_TYPE_Q4_1:
+            return (size_t) ne1 * ((size_t) repack_qs_stride(ne0 / 2) + (size_t)(ne0 / 32) * 4);
         // NVFP4: the IQ4_NL nibble plane with two f16 scales per 32 values (one per 16), 20 B per 32 values vs 18 canonical.
         case GGML_TYPE_NVFP4:
             return (size_t) ne1 * ((size_t) repack_qs_stride(ne0 / 2) + (size_t)(ne0 / 32) * 4);
@@ -736,11 +739,44 @@ template <> struct rp_traits<GGML_TYPE_Q5_0> {
 #endif
 };
 
+template <> struct rp_traits<GGML_TYPE_Q4_1> {
+    // 32-value affine block: x = d*q + m, q in [0,15], one half2 {d, m} per block, lossless repack.
+    // The affine epilogue does dlo*dx*idot - dhi*sum, so scale2 returns {d, -m}.
+    using slot_t = uint32_t;   // half2 {d, m} bits
+    static constexpr bool split_scales = false;
+    static constexpr bool affine       = true;
+    static constexpr bool raw_lds      = false;
+    struct geom {
+        uint32_t rs, rs_u4, n_sub;
+        size_t   dplane_off;
+        __host__ __device__ geom(uint32_t ne0, uint32_t ne1)
+            : rs(repack_qs_row_stride(GGML_TYPE_Q4_1, ne0)), rs_u4(rs >> 4),
+              n_sub(ne0 >> 5), dplane_off((size_t) ne1 * rs) {}
+    };
+#if defined(GGML_USE_HIP) && defined(__gfx906__)
+    static __device__ __forceinline__ void load_w(const uint8_t * __restrict__ wbase,
+            const geom & g, uint32_t wrow, uint32_t sb, uint4 & lo, uint4 & hi, uint32_t & d) {
+        const uint4 * qsp = reinterpret_cast<const uint4 *>(wbase);
+        const uint4  pk = rp_ldcs_u4(qsp + (size_t) wrow * g.rs_u4 + sb);
+        lo = make_uint4(pk.x & 0x0F0F0F0Fu, pk.y & 0x0F0F0F0Fu,
+                        pk.z & 0x0F0F0F0Fu, pk.w & 0x0F0F0F0Fu);
+        hi = make_uint4((pk.x >> 4) & 0x0F0F0F0Fu, (pk.y >> 4) & 0x0F0F0F0Fu,
+                        (pk.z >> 4) & 0x0F0F0F0Fu, (pk.w >> 4) & 0x0F0F0F0Fu);
+        d = reinterpret_cast<const uint32_t *>(wbase + g.dplane_off)[(size_t) wrow * g.n_sub + sb];
+    }
+    static __device__ __forceinline__ float2 scale2(const uint32_t slot) {
+        const float2 dm = __half22float2(*reinterpret_cast<const half2 *>(&slot));
+        return make_float2(dm.x, -dm.y);
+    }
+#endif
+};
+
 // One entry per supported repack type - generates the dispatch switches.
-#define RP_FOREACH_TYPE(X)     X(GGML_TYPE_Q8_0)          X(GGML_TYPE_MXFP4)          X(GGML_TYPE_IQ4_NL)          X(GGML_TYPE_Q4_0)          X(GGML_TYPE_NVFP4)          X(GGML_TYPE_Q6_K)          X(GGML_TYPE_Q4_K)          X(GGML_TYPE_Q5_K)          X(GGML_TYPE_Q5_1)          X(GGML_TYPE_Q5_0)
+#define RP_FOREACH_TYPE(X)     X(GGML_TYPE_Q8_0)          X(GGML_TYPE_MXFP4)          X(GGML_TYPE_IQ4_NL)          X(GGML_TYPE_Q4_0)          X(GGML_TYPE_Q4_1)          X(GGML_TYPE_NVFP4)          X(GGML_TYPE_Q6_K)          X(GGML_TYPE_Q4_K)          X(GGML_TYPE_Q5_K)          X(GGML_TYPE_Q5_1)          X(GGML_TYPE_Q5_0)
 void repack_q8_0_host(const block_q8_0 * blocks, uint8_t * dst, const int64_t ne0, const int64_t ne1);
 void repack_mxfp4_host(const block_mxfp4 * blocks, uint8_t * dst, const int64_t ne0, const int64_t ne1);
 void repack_iq4nl_host(const block_iq4_nl * blocks, uint8_t * dst, const int64_t ne0, const int64_t ne1);
+void repack_q41_host(const block_q4_1 * blocks, uint8_t * dst, const int64_t ne0, const int64_t ne1);
 void repack_nvfp4_host(const block_nvfp4 * blocks, uint8_t * dst, const int64_t ne0, const int64_t ne1);
 void repack_q6k_host(const block_q6_K * blocks, uint8_t * dst, const int64_t ne0, const int64_t ne1);
 void repack_q4k_host(const block_q4_K * blocks, uint8_t * dst, const int64_t ne0, const int64_t ne1);
