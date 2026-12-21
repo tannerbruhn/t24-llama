@@ -6,25 +6,26 @@
 
 bool ggml_cuda_rp_q4_0_mmv_enabled();
 bool ggml_cuda_rp_q4_0_multi_enabled();
-// most activation columns the dense mat-vec takes (GGML_CUDA_RP_MMV_COLS, 1..4, default 4)
+// most activation columns the dense mat-vec takes (GGML_CUDA_RP_MMV_COLS, 1..8, default 8)
 int ggml_cuda_rp_mmv_max_cols();
 bool ggml_cuda_rp_q4_0_mmv_supported(const ggml_tensor * mm);
 void ggml_cuda_rp_q4_0_mmv(ggml_backend_cuda_context & ctx, const ggml_tensor * mm);
 // n (<= RP_Q4_MAX_MATS) supported MUL_MATs that share src1, ne00 and weight type, in one launch
 void ggml_cuda_rp_q4_0_mmv_multi(ggml_backend_cuda_context & ctx, const ggml_tensor * const * mms, int n);
-// one supported single-token mat-vec followed by ADD(mm, residual): writes mm + residual to out in one launch
+// one supported mat-vec (1..8 cols) followed by ADD(mm, residual): writes mm + residual to out in one launch
 bool ggml_cuda_rp_add_enabled();
 void ggml_cuda_rp_q4_0_mmv_add(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const ggml_tensor * residual,
         ggml_tensor * out);
-// MUL_MAT_ID, one token, repacked Q4_0/Q8_0 experts
+// MUL_MAT_ID, one or more tokens (1..8), repacked Q4_0/Q8_0/IQ4_NL/Q4_1 experts
 bool ggml_cuda_rp_q4_0_mmv_id_supported(const ggml_tensor * mm);
 bool ggml_cuda_rp_q4_0_mmv_id_mt_supported(const ggml_tensor * mm);
 void ggml_cuda_rp_q4_0_mmv_id(ggml_backend_cuda_context & ctx, const ggml_tensor * mm);
-// glu = act(gate) * up in one launch (act 1 = SwiGLU, 2 = GeGLU tanh), gate/up as for ggml_cuda_rp_q4_0_mmv_multi
+// glu = act(gate) * up in one launch (act 1 = SwiGLU, 2 = GeGLU tanh), 1..8 cols
 bool ggml_cuda_rp_glu_enabled();
+bool ggml_cuda_rp_glu_nc_enabled();
 void ggml_cuda_rp_mmv_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
         ggml_tensor * glu, int act);
-// MoE, one token: gate/up expert mat-vecs (same ids, same src1, repacked Q4_0/Q8_0) and their GLU in one launch
+// MoE, 1..8 tokens: gate/up expert mat-vecs (same ids, same src1, repacked Q4_0/Q8_0/IQ4_NL) and their GLU in one launch
 bool ggml_cuda_rp_glu_id_enabled();
 void ggml_cuda_rp_mmv_glu_id(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
         ggml_tensor * glu, int act);
@@ -41,5 +42,5 @@ bool ggml_cuda_rp_f32_mmv_small_supported(const ggml_tensor * src0, const ggml_t
 void ggml_cuda_rp_f32_mmv_small(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
         ggml_tensor * dst);
 void ggml_cuda_rp_f32_mmv_small_multi(ggml_backend_cuda_context & ctx, const ggml_tensor * const * mms, int n);
-// claim the activation cache for t (planes written by the caller); nullptr if unavailable
-char * ggml_cuda_rp_xcache_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * t, int64_t ne00);
+// claim the activation cache for t (ncols columns of ne00; planes written by the caller); nullptr if unavailable
+char * ggml_cuda_rp_xcache_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * t, int64_t ne00, int64_t ncols = 1);

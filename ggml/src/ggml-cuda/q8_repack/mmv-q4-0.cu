@@ -532,6 +532,753 @@ static __global__ void __launch_bounds__(256) rp_mmv(
 #endif
 }
 
+// Multi-column dense mat-vec (NC = 2..8) for planar repacked types (Q4_0, IQ4_NL, Q4_1, Q8_0).
+// Stages activation chunks for all NC columns in LDS once per workgroup (256 threads = 4 waves, 9 KiB LDS),
+// unpacks each weight chunk ONCE across all NC columns, and supports multi-mat (QKV), fused residual ADD,
+// and fused SwiGLU/GeGLU (GLU = 1/2, R = 1, NM = 2).
+template <ggml_type WT, int LPR, int R, int GLU, int NC, bool RS = false>
+static __global__ void __launch_bounds__(256, NC <= 3 ? 4 : 3) rp_mmv_nc(
+        const rp_q4_mats mats, const int8_t * __restrict__ xq, const half2 * __restrict__ xds,
+        const uint32_t ne00) {
+    static_assert(NC >= 2 && NC <= 8, "rp_mmv_nc: NC must be 2..8");
+    static_assert(WT == GGML_TYPE_Q4_0 || WT == GGML_TYPE_IQ4_NL || WT == GGML_TYPE_Q4_1 || WT == GGML_TYPE_Q8_0,
+                  "rp_mmv_nc: planar types only");
+    static_assert(!RS || WT == GGML_TYPE_Q4_0, "rp_mmv_nc: row scale only for Q4_0");
+#if defined(GGML_USE_HIP) && defined(__gfx906__)
+    constexpr int  G     = 64 / LPR;
+    constexpr int  SH    = WT == GGML_TYPE_Q8_0 ? 1 : 0;
+    constexpr int  NM    = GLU != 0 ? 2 : 1;
+    constexpr bool Q8    = WT == GGML_TYPE_Q8_0;
+    constexpr bool Q41   = WT == GGML_TYPE_Q4_1;
+    constexpr bool IQ4   = WT == GGML_TYPE_IQ4_NL;
+    constexpr int  TK    = Q8 ? 64 : 32;
+    constexpr int  STEPS = TK / LPR;
+    static_assert(TK % LPR == 0 && STEPS >= 1, "rp_mmv_nc: LPR must divide TK");
+
+    __shared__ uint4 s_x0[NC][TK];
+    __shared__ uint4 s_x1[Q8 ? 1 : NC][Q8 ? 1 : TK];
+    __shared__ half2 s_ds[NC][32];
+
+    const uint32_t tid = threadIdx.y * 64 + threadIdx.x;
+    const uint32_t li  = threadIdx.x % LPR;
+    const uint32_t grp = threadIdx.x / LPR;
+
+    const uint8_t * w  = mats.w[0];
+    const uint8_t * w1 = mats.w[1];
+    const float   * res = nullptr;
+    float         * dst = mats.dst[0];
+    uint32_t        ne01 = mats.ne01[0];
+    uint32_t        wave_local = 0;
+    bool            wave_active = false;
+
+    if constexpr (GLU != 0) {
+        wave_local  = __builtin_amdgcn_readfirstlane(blockIdx.x * blockDim.y + threadIdx.y);
+        wave_active = (wave_local < mats.wave_end[0]) && (wave_local * G * R < ne01);
+    } else {
+        const uint32_t wave = __builtin_amdgcn_readfirstlane(blockIdx.x * blockDim.y + threadIdx.y);
+        int m = 0;
+#pragma unroll
+        for (int k = 0; k < RP_Q4_MAX_MATS - 1; ++k) {
+            m += (k < mats.n - 1 && wave >= mats.wave_end[k]) ? 1 : 0;
+        }
+        w           = mats.w[m];
+        dst         = mats.dst[m];
+        res         = mats.res[m];
+        ne01        = mats.ne01[m];
+        wave_local  = wave - (m > 0 ? mats.wave_end[m - 1] : 0);
+        wave_active = (wave < mats.wave_end[m]) && (wave_local * G * R < ne01);
+    }
+
+    const typename rp_traits<WT>::geom g(ne00, ne01);
+    const uint32_t n_ch  = g.n_sub << SH;
+    const uint32_t row0  = (wave_local * G + grp) * R;
+    const uint4  * x4    = reinterpret_cast<const uint4 *>(xq);
+    const uint32_t x4_s  = ne00 / 16;
+    const uint32_t ds_s  = ne00 / 32;
+
+    const uint4    * qsp[NM];
+    const uint16_t * dp[NM];
+    const uint32_t * dp32[NM];
+#pragma unroll
+    for (int mm = 0; mm < NM; ++mm) {
+        const uint8_t * wm = mm == 0 ? w : w1;
+        qsp[mm]  = reinterpret_cast<const uint4 *>(wm);
+        dp[mm]   = nullptr;
+        dp32[mm] = nullptr;
+        if constexpr (Q41) {
+            dp32[mm] = reinterpret_cast<const uint32_t *>(wm + g.dplane_off);
+        } else {
+            dp[mm] = reinterpret_cast<const uint16_t *>(wm + g.dplane_off);
+        }
+    }
+
+    size_t rq[R];
+    size_t rd[R];
+    float  acc[NC][NM][R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const uint32_t row = min(row0 + r, ne01 - 1);
+        rq[r] = (size_t) row * g.rs_u4;
+        rd[r] = (size_t) row * g.n_sub;
+#pragma unroll
+        for (int j = 0; j < NC; ++j) {
+#pragma unroll
+            for (int mm = 0; mm < NM; ++mm) {
+                acc[j][mm][r] = 0.0f;
+            }
+        }
+    }
+
+    float dws[NM][R];
+    if constexpr (RS) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+#pragma unroll
+            for (int mm = 0; mm < NM; ++mm) {
+                dws[mm][r] = wave_active ? __half2float(*reinterpret_cast<const __half *>(&dp[mm][rd[r]])) : 0.0f;
+            }
+        }
+    }
+
+    for (uint32_t c_base = 0; c_base < n_ch; c_base += TK) {
+        // Cooperative load of NC activation columns for this TK-chunk tile into LDS
+        if constexpr (Q8) {
+#pragma unroll
+            for (uint32_t idx = tid; idx < (uint32_t) (NC * 64); idx += 256) {
+                const uint32_t col = idx >> 6;
+                const uint32_t ck  = idx & 63;
+                if (c_base + ck < n_ch) {
+                    s_x0[col][ck] = x4[(size_t) col * x4_s + c_base + ck];
+                }
+            }
+            const uint32_t col = tid >> 5;
+            const uint32_t bk  = tid & 31;
+            if (col < (uint32_t) NC && (c_base >> 1) + bk < g.n_sub) {
+                s_ds[col][bk] = xds[(size_t) col * ds_s + (c_base >> 1) + bk];
+            }
+        } else {
+            const uint32_t col = tid >> 5;
+            const uint32_t ck  = tid & 31;
+            if (col < (uint32_t) NC && c_base + ck < n_ch) {
+                const uint32_t cg = c_base + ck;
+                s_x0[col][ck] = x4[(size_t) col * x4_s + 2 * cg];
+                s_x1[col][ck] = x4[(size_t) col * x4_s + 2 * cg + 1];
+                s_ds[col][ck] = xds[(size_t) col * ds_s + cg];
+            }
+        }
+
+        // When STEPS == 1 (LPR == TK), prefetch HBM2 weights BEFORE __syncthreads so latency overlaps LDS fill!
+        uint4    qp[NM][R];
+        uint16_t dp_r[NM][R];
+        uint32_t d41_r[NM][R];
+        if constexpr (STEPS == 1) {
+            const uint32_t c = c_base + li;
+            if (wave_active && c < n_ch) {
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+#pragma unroll
+                    for (int mm = 0; mm < NM; ++mm) {
+                        qp[mm][r] = qsp[mm][rq[r] + c];
+                        if constexpr (Q41) {
+                            d41_r[mm][r] = dp32[mm][rd[r] + c];
+                        } else if constexpr (!RS) {
+                            dp_r[mm][r] = dp[mm][rd[r] + (c >> SH)];
+                        }
+                    }
+                }
+            }
+        }
+
+        __syncthreads();
+
+#pragma unroll
+        for (int st = 0; st < STEPS; ++st) {
+            const uint32_t ck = li + (uint32_t) (st * LPR);
+            const uint32_t c  = c_base + ck;
+            if (wave_active && c < n_ch) {
+                uint4    q[NM][R];
+                uint16_t d[NM][R];
+                uint32_t d41[NM][R];
+                if constexpr (STEPS == 1) {
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+#pragma unroll
+                        for (int mm = 0; mm < NM; ++mm) {
+                            q[mm][r]   = qp[mm][r];
+                            d[mm][r]   = dp_r[mm][r];
+                            d41[mm][r] = d41_r[mm][r];
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+#pragma unroll
+                        for (int mm = 0; mm < NM; ++mm) {
+                            q[mm][r] = qsp[mm][rq[r] + c];
+                            if constexpr (Q41) {
+                                d41[mm][r] = dp32[mm][rd[r] + c];
+                            } else if constexpr (!RS) {
+                                d[mm][r] = dp[mm][rd[r] + (c >> SH)];
+                            }
+                        }
+                    }
+                }
+
+                // Unpack weights & scales ONCE across all NC activation columns!
+                if constexpr (Q8) {
+                    float dw[NM][R];
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+#pragma unroll
+                        for (int mm = 0; mm < NM; ++mm) {
+                            dw[mm][r] = __half2float(*reinterpret_cast<const __half *>(&d[mm][r]));
+                        }
+                    }
+#pragma unroll
+                    for (int j = 0; j < NC; ++j) {
+                        const uint4 x  = s_x0[j][ck];
+                        const float dx = __low2float(s_ds[j][ck >> 1]);
+#pragma unroll
+                        for (int r = 0; r < R; ++r) {
+#pragma unroll
+                            for (int mm = 0; mm < NM; ++mm) {
+                                int s = 0;
+                                s = ggml_cuda_dp4a((int) q[mm][r].x, (int) x.x, s);
+                                s = ggml_cuda_dp4a((int) q[mm][r].y, (int) x.y, s);
+                                s = ggml_cuda_dp4a((int) q[mm][r].z, (int) x.z, s);
+                                s = ggml_cuda_dp4a((int) q[mm][r].w, (int) x.w, s);
+                                acc[j][mm][r] += dw[mm][r] * dx * (float) s;
+                            }
+                        }
+                    }
+                } else if constexpr (IQ4) {
+                    uint4 lo[NM][R], hi[NM][R];
+                    float dw[NM][R];
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+#pragma unroll
+                        for (int mm = 0; mm < NM; ++mm) {
+                            rp_iq4nl_expand(q[mm][r], lo[mm][r], hi[mm][r]);
+                            dw[mm][r] = __half2float(*reinterpret_cast<const __half *>(&d[mm][r]));
+                        }
+                    }
+#pragma unroll
+                    for (int j = 0; j < NC; ++j) {
+                        const uint4 x0 = s_x0[j][ck];
+                        const uint4 x1 = s_x1[j][ck];
+                        const float dx = __low2float(s_ds[j][ck]);
+#pragma unroll
+                        for (int r = 0; r < R; ++r) {
+#pragma unroll
+                            for (int mm = 0; mm < NM; ++mm) {
+                                int s = 0;
+                                s = ggml_cuda_dp4a((int) lo[mm][r].x, (int) x0.x, s);
+                                s = ggml_cuda_dp4a((int) lo[mm][r].y, (int) x0.y, s);
+                                s = ggml_cuda_dp4a((int) lo[mm][r].z, (int) x0.z, s);
+                                s = ggml_cuda_dp4a((int) lo[mm][r].w, (int) x0.w, s);
+                                s = ggml_cuda_dp4a((int) hi[mm][r].x, (int) x1.x, s);
+                                s = ggml_cuda_dp4a((int) hi[mm][r].y, (int) x1.y, s);
+                                s = ggml_cuda_dp4a((int) hi[mm][r].z, (int) x1.z, s);
+                                s = ggml_cuda_dp4a((int) hi[mm][r].w, (int) x1.w, s);
+                                acc[j][mm][r] += dw[mm][r] * dx * (float) s;
+                            }
+                        }
+                    }
+                } else if constexpr (Q41) {
+                    const uint32_t mk = 0x0F0F0F0Fu;
+                    uint4  lo[NM][R], hi[NM][R];
+                    float2 dm[NM][R];
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+#pragma unroll
+                        for (int mm = 0; mm < NM; ++mm) {
+                            const uint4 & qq = q[mm][r];
+                            lo[mm][r] = make_uint4(qq.x & mk, qq.y & mk, qq.z & mk, qq.w & mk);
+                            hi[mm][r] = make_uint4((qq.x >> 4) & mk, (qq.y >> 4) & mk, (qq.z >> 4) & mk, (qq.w >> 4) & mk);
+                            dm[mm][r] = __half22float2(*reinterpret_cast<const half2 *>(&d41[mm][r]));
+                        }
+                    }
+#pragma unroll
+                    for (int j = 0; j < NC; ++j) {
+                        const uint4 x0  = s_x0[j][ck];
+                        const uint4 x1  = s_x1[j][ck];
+                        const half2 dsh = s_ds[j][ck];
+                        const float dx  = __low2float(dsh);
+                        const int   sq  = (int) *(reinterpret_cast<const int16_t *>(&dsh) + 1);
+#pragma unroll
+                        for (int r = 0; r < R; ++r) {
+#pragma unroll
+                            for (int mm = 0; mm < NM; ++mm) {
+                                int s = 0;
+                                s = ggml_cuda_dp4a((int) lo[mm][r].x, (int) x0.x, s);
+                                s = ggml_cuda_dp4a((int) lo[mm][r].y, (int) x0.y, s);
+                                s = ggml_cuda_dp4a((int) lo[mm][r].z, (int) x0.z, s);
+                                s = ggml_cuda_dp4a((int) lo[mm][r].w, (int) x0.w, s);
+                                s = ggml_cuda_dp4a((int) hi[mm][r].x, (int) x1.x, s);
+                                s = ggml_cuda_dp4a((int) hi[mm][r].y, (int) x1.y, s);
+                                s = ggml_cuda_dp4a((int) hi[mm][r].z, (int) x1.z, s);
+                                s = ggml_cuda_dp4a((int) hi[mm][r].w, (int) x1.w, s);
+                                acc[j][mm][r] += dx * (dm[mm][r].x * (float) s + dm[mm][r].y * (float) sq);
+                            }
+                        }
+                    }
+                } else {
+                    const uint32_t mk = 0x0F0F0F0Fu;
+                    uint4 lo[NM][R], hi[NM][R];
+                    float dw[NM][R];
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+#pragma unroll
+                        for (int mm = 0; mm < NM; ++mm) {
+                            const uint4 & qq = q[mm][r];
+                            lo[mm][r] = make_uint4(qq.x & mk, qq.y & mk, qq.z & mk, qq.w & mk);
+                            hi[mm][r] = make_uint4((qq.x >> 4) & mk, (qq.y >> 4) & mk, (qq.z >> 4) & mk, (qq.w >> 4) & mk);
+                            if constexpr (RS) {
+                                dw[mm][r] = mats.rs_late ? 1.0f : dws[mm][r];
+                            } else {
+                                dw[mm][r] = __half2float(*reinterpret_cast<const __half *>(&d[mm][r]));
+                            }
+                        }
+                    }
+#pragma unroll
+                    for (int j = 0; j < NC; ++j) {
+                        const uint4 x0  = s_x0[j][ck];
+                        const uint4 x1  = s_x1[j][ck];
+                        const half2 dsh = s_ds[j][ck];
+                        const float dx  = __low2float(dsh);
+                        const int   sq  = (int) *(reinterpret_cast<const int16_t *>(&dsh) + 1);
+#pragma unroll
+                        for (int r = 0; r < R; ++r) {
+#pragma unroll
+                            for (int mm = 0; mm < NM; ++mm) {
+                                int s = 0;
+                                s = ggml_cuda_dp4a((int) lo[mm][r].x, (int) x0.x, s);
+                                s = ggml_cuda_dp4a((int) lo[mm][r].y, (int) x0.y, s);
+                                s = ggml_cuda_dp4a((int) lo[mm][r].z, (int) x0.z, s);
+                                s = ggml_cuda_dp4a((int) lo[mm][r].w, (int) x0.w, s);
+                                s = ggml_cuda_dp4a((int) hi[mm][r].x, (int) x1.x, s);
+                                s = ggml_cuda_dp4a((int) hi[mm][r].y, (int) x1.y, s);
+                                s = ggml_cuda_dp4a((int) hi[mm][r].z, (int) x1.z, s);
+                                s = ggml_cuda_dp4a((int) hi[mm][r].w, (int) x1.w, s);
+                                acc[j][mm][r] += dw[mm][r] * dx * (float) (s - 8 * sq);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        __syncthreads();
+    }
+
+    if (!wave_active) {
+        return;
+    }
+
+#pragma unroll
+    for (int j = 0; j < NC; ++j) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+#pragma unroll
+            for (int mm = 0; mm < NM; ++mm) {
+                acc[j][mm][r] = rp_warp_reduce_sum<LPR>(acc[j][mm][r]);
+                if constexpr (RS) {
+                    if (mats.rs_late) {
+                        acc[j][mm][r] *= dws[mm][r];
+                    }
+                }
+            }
+        }
+    }
+
+    if (li == 0) {
+#pragma unroll
+        for (int j = 0; j < NC; ++j) {
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const uint32_t row = row0 + r;
+                if (row < ne01) {
+                    const size_t idx = (size_t) j * ne01 + row;
+                    if constexpr (GLU == 1) {
+                        const float gt = acc[j][0][r];
+                        dst[idx] = gt / (1.0f + expf(-gt)) * acc[j][NM - 1][r];
+                    } else if constexpr (GLU == 2) {
+                        const float gt = acc[j][0][r];
+                        const float GELU_COEF_A    = 0.044715f;
+                        const float SQRT_2_OVER_PI = 0.79788456080286535587989211986876f;
+                        dst[idx] = 0.5f * gt * (1.0f + tanhf(SQRT_2_OVER_PI * gt * (1.0f + GELU_COEF_A * gt * gt))) * acc[j][NM - 1][r];
+                    } else {
+                        dst[idx] = res != nullptr ? acc[j][0][r] + res[idx] : acc[j][0][r];
+                    }
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(mats, xq, xds, ne00);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// Wave64-ballot MoE expert compactor for multi-token verify (n_tok = 2..8, n_used * n_tok <= 64, n_expert <= 512).
+// Deduplicates repeated expert assignments across tokens in ~1.5 us with zero host sync (HIP-graph safe).
+struct rp_moe_dedup_meta {
+    uint32_t n_unique;
+    int32_t  exp[64];
+    uint64_t mask[64];
+};
+
+static __global__ void __launch_bounds__(64) rp_compact_moe_ids_k(
+        const int32_t * __restrict__ ids, const uint32_t n_used, const uint32_t n_assign,
+        const uint32_t ids_s1, const uint32_t n_expert, rp_moe_dedup_meta * __restrict__ meta) {
+#if defined(GGML_USE_HIP) && defined(__gfx906__)
+    __shared__ uint32_t s_lo[512];
+    __shared__ uint32_t s_hi[512];
+    const uint32_t t = threadIdx.x;
+    for (uint32_t i = t; i < n_expert; i += 64) {
+        s_lo[i] = 0u;
+        s_hi[i] = 0u;
+    }
+    __syncthreads();
+
+    int32_t e = -1;
+    if (t < n_assign) {
+        const uint32_t tok  = t / n_used;
+        const uint32_t slot = t - tok * n_used;
+        const int32_t  ev   = ids[tok * ids_s1 + slot];
+        if (ev >= 0 && (uint32_t) ev < n_expert) {
+            e = ev;
+            if (t < 32u) {
+                atomicOr(&s_lo[ev], 1u << t);
+            } else {
+                atomicOr(&s_hi[ev], 1u << (t - 32u));
+            }
+        }
+    }
+    __syncthreads();
+
+    const uint64_t m          = e >= 0 ? ((uint64_t) s_lo[e] | ((uint64_t) s_hi[e] << 32)) : 0ULL;
+    const uint64_t lower_mask = t == 0u ? 0ULL : ((1ULL << t) - 1ULL);
+    const bool     is_first   = (e >= 0) && ((m & lower_mask) == 0ULL);
+    const uint64_t ballot     = __ballot64(is_first);
+    if (is_first) {
+        const uint32_t uid = (uint32_t) __popcll(ballot & lower_mask);
+        meta->exp[uid]  = e;
+        meta->mask[uid] = m;
+    }
+    if (t == 0u) {
+        meta->n_unique = (uint32_t) __popcll(ballot);
+    }
+#else
+    GGML_UNUSED_VARS(ids, n_used, n_assign, ids_s1, n_expert, meta);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// Deduplicated MoE mat-vec (plain or fused gate+up+GLU) for n_tok = 2..8:
+// loads each unique expert's weights ONCE from HBM2 and accumulates across all (tok, slot) hits in meta->mask[uid].
+template <ggml_type WT, int LPR, int R, int GLU = 0>
+static __global__ void __launch_bounds__(256) rp_mmv_id_dedup(
+        const rp_q4_ids idp, const rp_moe_dedup_meta * __restrict__ meta,
+        const int8_t * __restrict__ xq, const half2 * __restrict__ xds, const uint32_t ne00) {
+    static_assert(WT == GGML_TYPE_Q4_0 || WT == GGML_TYPE_IQ4_NL || WT == GGML_TYPE_Q4_1 || WT == GGML_TYPE_Q8_0,
+                  "rp_mmv_id_dedup: planar types only");
+#if defined(GGML_USE_HIP) && defined(__gfx906__)
+    const uint32_t uid = blockIdx.y;
+    if (uid >= meta->n_unique) {
+        return;
+    }
+    constexpr int  G   = 64 / LPR;
+    constexpr int  SH  = WT == GGML_TYPE_Q8_0 ? 1 : 0;
+    constexpr int  NM  = GLU != 0 ? 2 : 1;
+    constexpr bool Q8  = WT == GGML_TYPE_Q8_0;
+    constexpr bool Q41 = WT == GGML_TYPE_Q4_1;
+    constexpr bool IQ4 = WT == GGML_TYPE_IQ4_NL;
+
+    const uint32_t wave_local = __builtin_amdgcn_readfirstlane(blockIdx.x * blockDim.y + threadIdx.y);
+    const uint32_t ne01       = idp.ne01;
+    if (wave_local * G * R >= ne01) {
+        return;
+    }
+
+    const int32_t  e    = __builtin_amdgcn_readfirstlane(meta->exp[uid]);
+    const uint64_t mraw = meta->mask[uid];
+    const uint32_t mlo  = __builtin_amdgcn_readfirstlane((uint32_t) mraw);
+    const uint32_t mhi  = __builtin_amdgcn_readfirstlane((uint32_t) (mraw >> 32));
+    uint64_t       mask = (uint64_t) mlo | ((uint64_t) mhi << 32);
+
+    const uint8_t * w  = idp.w + (size_t) e * idp.expert_stride;
+    const uint8_t * w1 = GLU != 0 ? (idp.w2 + (size_t) e * idp.expert_stride) : w;
+
+    const typename rp_traits<WT>::geom g(ne00, ne01);
+    const uint32_t n_ch = g.n_sub << SH;
+    const uint32_t li   = threadIdx.x % LPR;
+    const uint32_t row0 = (wave_local * G + threadIdx.x / LPR) * R;
+    const uint4  * x4   = reinterpret_cast<const uint4 *>(xq);
+    const uint32_t x4_s = ne00 / 16;
+    const uint32_t ds_s = ne00 / 32;
+
+    const uint4    * qsp[NM];
+    const uint16_t * dp[NM];
+    const uint32_t * dp32[NM];
+#pragma unroll
+    for (int mm = 0; mm < NM; ++mm) {
+        const uint8_t * wm = mm == 0 ? w : w1;
+        qsp[mm]  = reinterpret_cast<const uint4 *>(wm);
+        dp[mm]   = nullptr;
+        dp32[mm] = nullptr;
+        if constexpr (Q41) {
+            dp32[mm] = reinterpret_cast<const uint32_t *>(wm + g.dplane_off);
+        } else {
+            dp[mm] = reinterpret_cast<const uint16_t *>(wm + g.dplane_off);
+        }
+    }
+
+    size_t rq[R];
+    size_t rd[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const uint32_t row = min(row0 + r, ne01 - 1);
+        rq[r] = (size_t) row * g.rs_u4;
+        rd[r] = (size_t) row * g.n_sub;
+    }
+
+    while (mask != 0ULL) {
+        uint32_t dslot[8];
+        uint32_t xcol[8];
+        int      cnt = 0;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            if (mask != 0ULL) {
+                const uint32_t s = (uint32_t) (__ffsll((long long) mask) - 1);
+                mask &= mask - 1ULL;
+                dslot[k] = __builtin_amdgcn_readfirstlane(s);
+                xcol[k]  = __builtin_amdgcn_readfirstlane(idp.ne11 == 1 ? (s / idp.n_used) : s);
+                ++cnt;
+            } else {
+                dslot[k] = 0;
+                xcol[k]  = 0;
+            }
+        }
+        cnt = __builtin_amdgcn_readfirstlane(cnt);
+
+        float acc[8][NM][R];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+#pragma unroll
+            for (int mm = 0; mm < NM; ++mm) {
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    acc[k][mm][r] = 0.0f;
+                }
+            }
+        }
+
+        for (uint32_t c = li; c < n_ch; c += LPR) {
+            uint4    q[NM][R];
+            uint16_t d[NM][R];
+            uint32_t d41[NM][R];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+#pragma unroll
+                for (int mm = 0; mm < NM; ++mm) {
+                    q[mm][r] = qsp[mm][rq[r] + c];
+                    if constexpr (Q41) {
+                        d41[mm][r] = dp32[mm][rd[r] + c];
+                    } else {
+                        d[mm][r] = dp[mm][rd[r] + (c >> SH)];
+                    }
+                }
+            }
+
+            if constexpr (Q8) {
+                float dw[NM][R];
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+#pragma unroll
+                    for (int mm = 0; mm < NM; ++mm) {
+                        dw[mm][r] = __half2float(*reinterpret_cast<const __half *>(&d[mm][r]));
+                    }
+                }
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    if (k < cnt) {
+                        const uint4 x  = x4[(size_t) xcol[k] * x4_s + c];
+                        const float dx = __low2float(xds[(size_t) xcol[k] * ds_s + (c >> 1)]);
+#pragma unroll
+                        for (int r = 0; r < R; ++r) {
+#pragma unroll
+                            for (int mm = 0; mm < NM; ++mm) {
+                                int s = 0;
+                                s = ggml_cuda_dp4a((int) q[mm][r].x, (int) x.x, s);
+                                s = ggml_cuda_dp4a((int) q[mm][r].y, (int) x.y, s);
+                                s = ggml_cuda_dp4a((int) q[mm][r].z, (int) x.z, s);
+                                s = ggml_cuda_dp4a((int) q[mm][r].w, (int) x.w, s);
+                                acc[k][mm][r] += dw[mm][r] * dx * (float) s;
+                            }
+                        }
+                    }
+                }
+            } else if constexpr (IQ4) {
+                uint4 lo[NM][R], hi[NM][R];
+                float dw[NM][R];
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+#pragma unroll
+                    for (int mm = 0; mm < NM; ++mm) {
+                        rp_iq4nl_expand(q[mm][r], lo[mm][r], hi[mm][r]);
+                        dw[mm][r] = __half2float(*reinterpret_cast<const __half *>(&d[mm][r]));
+                    }
+                }
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    if (k < cnt) {
+                        const uint4 * x4k = x4 + (size_t) xcol[k] * x4_s;
+                        const uint4   x0  = x4k[2 * c];
+                        const uint4   x1  = x4k[2 * c + 1];
+                        const float   dx  = __low2float(xds[(size_t) xcol[k] * ds_s + c]);
+#pragma unroll
+                        for (int r = 0; r < R; ++r) {
+#pragma unroll
+                            for (int mm = 0; mm < NM; ++mm) {
+                                int s = 0;
+                                s = ggml_cuda_dp4a((int) lo[mm][r].x, (int) x0.x, s);
+                                s = ggml_cuda_dp4a((int) lo[mm][r].y, (int) x0.y, s);
+                                s = ggml_cuda_dp4a((int) lo[mm][r].z, (int) x0.z, s);
+                                s = ggml_cuda_dp4a((int) lo[mm][r].w, (int) x0.w, s);
+                                s = ggml_cuda_dp4a((int) hi[mm][r].x, (int) x1.x, s);
+                                s = ggml_cuda_dp4a((int) hi[mm][r].y, (int) x1.y, s);
+                                s = ggml_cuda_dp4a((int) hi[mm][r].z, (int) x1.z, s);
+                                s = ggml_cuda_dp4a((int) hi[mm][r].w, (int) x1.w, s);
+                                acc[k][mm][r] += dw[mm][r] * dx * (float) s;
+                            }
+                        }
+                    }
+                }
+            } else if constexpr (Q41) {
+                const uint32_t mk = 0x0F0F0F0Fu;
+                uint4  lo[NM][R], hi[NM][R];
+                float2 dm[NM][R];
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+#pragma unroll
+                    for (int mm = 0; mm < NM; ++mm) {
+                        const uint4 & qq = q[mm][r];
+                        lo[mm][r] = make_uint4(qq.x & mk, qq.y & mk, qq.z & mk, qq.w & mk);
+                        hi[mm][r] = make_uint4((qq.x >> 4) & mk, (qq.y >> 4) & mk, (qq.z >> 4) & mk, (qq.w >> 4) & mk);
+                        dm[mm][r] = __half22float2(*reinterpret_cast<const half2 *>(&d41[mm][r]));
+                    }
+                }
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    if (k < cnt) {
+                        const uint4 * x4k = x4 + (size_t) xcol[k] * x4_s;
+                        const uint4   x0  = x4k[2 * c];
+                        const uint4   x1  = x4k[2 * c + 1];
+                        const half2   dsh = xds[(size_t) xcol[k] * ds_s + c];
+                        const float   dx  = __low2float(dsh);
+                        const int     sq  = (int) *(reinterpret_cast<const int16_t *>(&dsh) + 1);
+#pragma unroll
+                        for (int r = 0; r < R; ++r) {
+#pragma unroll
+                            for (int mm = 0; mm < NM; ++mm) {
+                                int s = 0;
+                                s = ggml_cuda_dp4a((int) lo[mm][r].x, (int) x0.x, s);
+                                s = ggml_cuda_dp4a((int) lo[mm][r].y, (int) x0.y, s);
+                                s = ggml_cuda_dp4a((int) lo[mm][r].z, (int) x0.z, s);
+                                s = ggml_cuda_dp4a((int) lo[mm][r].w, (int) x0.w, s);
+                                s = ggml_cuda_dp4a((int) hi[mm][r].x, (int) x1.x, s);
+                                s = ggml_cuda_dp4a((int) hi[mm][r].y, (int) x1.y, s);
+                                s = ggml_cuda_dp4a((int) hi[mm][r].z, (int) x1.z, s);
+                                s = ggml_cuda_dp4a((int) hi[mm][r].w, (int) x1.w, s);
+                                acc[k][mm][r] += dx * (dm[mm][r].x * (float) s + dm[mm][r].y * (float) sq);
+                            }
+                        }
+                    }
+                }
+            } else {
+                const uint32_t mk = 0x0F0F0F0Fu;
+                uint4 lo[NM][R], hi[NM][R];
+                float dw[NM][R];
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+#pragma unroll
+                    for (int mm = 0; mm < NM; ++mm) {
+                        const uint4 & qq = q[mm][r];
+                        lo[mm][r] = make_uint4(qq.x & mk, qq.y & mk, qq.z & mk, qq.w & mk);
+                        hi[mm][r] = make_uint4((qq.x >> 4) & mk, (qq.y >> 4) & mk, (qq.z >> 4) & mk, (qq.w >> 4) & mk);
+                        dw[mm][r] = __half2float(*reinterpret_cast<const __half *>(&d[mm][r]));
+                    }
+                }
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    if (k < cnt) {
+                        const uint4 * x4k = x4 + (size_t) xcol[k] * x4_s;
+                        const uint4   x0  = x4k[2 * c];
+                        const uint4   x1  = x4k[2 * c + 1];
+                        const half2   dsh = xds[(size_t) xcol[k] * ds_s + c];
+                        const float   dx  = __low2float(dsh);
+                        const int     sq  = (int) *(reinterpret_cast<const int16_t *>(&dsh) + 1);
+#pragma unroll
+                        for (int r = 0; r < R; ++r) {
+#pragma unroll
+                            for (int mm = 0; mm < NM; ++mm) {
+                                int s = 0;
+                                s = ggml_cuda_dp4a((int) lo[mm][r].x, (int) x0.x, s);
+                                s = ggml_cuda_dp4a((int) lo[mm][r].y, (int) x0.y, s);
+                                s = ggml_cuda_dp4a((int) lo[mm][r].z, (int) x0.z, s);
+                                s = ggml_cuda_dp4a((int) lo[mm][r].w, (int) x0.w, s);
+                                s = ggml_cuda_dp4a((int) hi[mm][r].x, (int) x1.x, s);
+                                s = ggml_cuda_dp4a((int) hi[mm][r].y, (int) x1.y, s);
+                                s = ggml_cuda_dp4a((int) hi[mm][r].z, (int) x1.z, s);
+                                s = ggml_cuda_dp4a((int) hi[mm][r].w, (int) x1.w, s);
+                                acc[k][mm][r] += dw[mm][r] * dx * (float) (s - 8 * sq);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            if (k < cnt) {
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+#pragma unroll
+                    for (int mm = 0; mm < NM; ++mm) {
+                        acc[k][mm][r] = rp_warp_reduce_sum<LPR>(acc[k][mm][r]);
+                    }
+                }
+                if (li == 0) {
+                    float * dstk = idp.dst + (size_t) dslot[k] * idp.dst_s1;
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const uint32_t row = row0 + r;
+                        if (row < ne01) {
+                            if constexpr (GLU == 1) {
+                                const float gt = acc[k][0][r];
+                                dstk[row] = gt / (1.0f + expf(-gt)) * acc[k][NM - 1][r];
+                            } else if constexpr (GLU == 2) {
+                                const float gt = acc[k][0][r];
+                                const float GELU_COEF_A    = 0.044715f;
+                                const float SQRT_2_OVER_PI = 0.79788456080286535587989211986876f;
+                                dstk[row] = 0.5f * gt * (1.0f + tanhf(SQRT_2_OVER_PI * gt * (1.0f + GELU_COEF_A * gt * gt))) * acc[k][NM - 1][r];
+                            } else {
+                                dstk[row] = acc[k][0][r];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(idp, meta, xq, xds, ne00);
+    NO_DEVICE_CODE;
+#endif
+}
+
 // GGML_CUDA_RP_ROWSCALE_LATE: 0 (default) applies the W4-row scale per term (bit-identical
 // to the per-block path), 1 after the reduction (same speed, not bit-identical)
 static uint32_t rp_rowscale_late() {
@@ -545,8 +1292,8 @@ bool ggml_cuda_rp_q4_0_mmv_enabled() {
 }
 
 int ggml_cuda_rp_mmv_max_cols() {
-    static const int n = rp_q4_env("GGML_CUDA_RP_MMV_COLS", 4);
-    return n < 1 ? 1 : n > 4 ? 4 : n;
+    static const int n = rp_q4_env("GGML_CUDA_RP_MMV_COLS", 8);
+    return n < 1 ? 1 : n > 8 ? 8 : n;
 }
 
 bool ggml_cuda_rp_q4_0_multi_enabled() {
@@ -588,17 +1335,23 @@ static bool rp_weight_ok(const ggml_tensor * src0) {
     return false;
 }
 
-// a repacked Q4_0/Q8_0 (or canonical Q4_K) weight times a single F32 token: what rp_mmv computes
+static bool rp_mmv_planar_nc_ok(const ggml_type t) {
+    return t == GGML_TYPE_Q4_0 || t == GGML_TYPE_IQ4_NL || t == GGML_TYPE_Q4_1 || t == GGML_TYPE_Q8_0;
+}
+
+// a repacked Q4_0/Q8_0 (or canonical Q4_K) weight times 1..8 F32 tokens: what rp_mmv / rp_mmv_nc computes
 bool ggml_cuda_rp_q4_0_mmv_supported(const ggml_tensor * mm) {
     if (mm->op != GGML_OP_MUL_MAT || !ggml_cuda_rp_q4_0_mmv_enabled()) {
         return false;
     }
     const ggml_tensor * src0 = mm->src[0];
     const ggml_tensor * src1 = mm->src[1];
+    const int64_t max_c = rp_mmv_planar_nc_ok(src0->type) ? ggml_cuda_rp_mmv_max_cols()
+                                                           : std::min(ggml_cuda_rp_mmv_max_cols(), 4);
     return rp_mmv_type_ok(src0->type) &&
            src0->view_src == nullptr && src0->ne[2] == 1 && src0->ne[3] == 1 &&
            rp_weight_ok(src0) &&
-           src1->type == GGML_TYPE_F32 && src1->ne[1] >= 1 && src1->ne[1] <= ggml_cuda_rp_mmv_max_cols() &&
+           src1->type == GGML_TYPE_F32 && src1->ne[1] >= 1 && src1->ne[1] <= max_c &&
            src1->ne[2] == 1 && src1->ne[3] == 1 &&
            src1->nb[0] == sizeof(float) && (src1->ne[1] == 1 || src1->nb[1] == src1->ne[0] * sizeof(float)) &&
            mm->type == GGML_TYPE_F32 && ggml_is_contiguous(mm);
@@ -695,17 +1448,108 @@ static char * rp_quantize_src1(ggml_backend_cuda_context & ctx, const ggml_tenso
     return xb;
 }
 
-// Claim the activation cache for t (one column of ne00) without quantizing: the caller writes the planes itself
+// Claim the activation cache for t (ncols columns of ne00) without quantizing: the caller writes the planes itself
 // (norm-q.cu). nullptr when the cache is off, not allocated yet, or too small.
-char * ggml_cuda_rp_xcache_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * t, const int64_t ne00) {
+char * ggml_cuda_rp_xcache_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * t, const int64_t ne00, const int64_t ncols) {
     static const bool use_cache = rp_q4_env("GGML_CUDA_RP_Q4_XCACHE", 1) != 0;
     rp_q4_xcache & c = g_rp_q4_xcache[ctx.device];
-    const size_t xbytes = ne00 + (ne00 / 32) * sizeof(half2);
+    const size_t xbytes = (size_t) ncols * (size_t) (ne00 + (ne00 / 32) * sizeof(half2));
     if (!use_cache || c.buf == nullptr || xbytes > c.cap) {
         return nullptr;
     }
-    c.t = t; c.data = t->data; c.ne0 = ne00; c.ne1 = 1; c.gen = ggml_cuda_mmvq_q8_cache_gen(ctx.device);
+    c.t = t; c.data = t->data; c.ne0 = ne00; c.ne1 = ncols; c.gen = ggml_cuda_mmvq_q8_cache_gen(ctx.device);
     return c.buf;
+}
+
+struct rp_moe_dedup_cache {
+    const ggml_tensor * ids_t    = nullptr;
+    const void        * ids_data = nullptr;
+    int64_t             n_used   = 0;
+    int64_t             n_tok    = 0;
+    int64_t             ids_s1   = 0;
+    uint64_t            gen      = 0;
+    rp_moe_dedup_meta * buf      = nullptr;
+};
+static rp_moe_dedup_cache g_rp_moe_dedup[GGML_CUDA_MAX_DEVICES];
+
+static rp_moe_dedup_meta * rp_moe_dedup_prepare(ggml_backend_cuda_context & ctx, const ggml_tensor * ids,
+        const int64_t n_expert, ggml_cuda_pool_alloc<rp_moe_dedup_meta> & own) {
+    static const bool on = rp_q4_env("GGML_CUDA_RP_MOE_DEDUP", 1) != 0;
+    const int64_t n_used   = ids->ne[0];
+    const int64_t n_tok    = ids->ne[1];
+    const int64_t n_assign = n_used * n_tok;
+    if (!on || n_tok < 2 || n_tok > 8 || n_assign > 64 || n_expert <= 0 || n_expert > 512) {
+        return nullptr;
+    }
+    cudaStream_t stream = ctx.stream();
+    const int64_t ids_s1 = ids->nb[1] / sizeof(int32_t);
+    rp_moe_dedup_cache & c = g_rp_moe_dedup[ctx.device];
+    if (c.buf == nullptr && !rp_q4_capturing(stream)) {
+        if (cudaMalloc((void **) &c.buf, sizeof(rp_moe_dedup_meta)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            c.buf = nullptr;
+        }
+    }
+    rp_moe_dedup_meta * meta = nullptr;
+    bool hit = false;
+    if (c.buf != nullptr) {
+        const uint64_t gen = ggml_cuda_mmvq_q8_cache_gen(ctx.device);
+        hit = (c.ids_t == ids && c.ids_data == ids->data && c.n_used == n_used && c.n_tok == n_tok &&
+               c.ids_s1 == ids_s1 && c.gen == gen);
+        c.ids_t = ids; c.ids_data = ids->data; c.n_used = n_used; c.n_tok = n_tok; c.ids_s1 = ids_s1; c.gen = gen;
+        meta = c.buf;
+    } else {
+        meta = own.alloc(1);
+    }
+    if (!hit) {
+        rp_compact_moe_ids_k<<<1, 64, 0, stream>>>(
+            (const int32_t *) ids->data, (uint32_t) n_used, (uint32_t) n_assign,
+            (uint32_t) ids_s1, (uint32_t) n_expert, meta);
+    }
+    return meta;
+}
+
+template <ggml_type WT, int GLU, int NC>
+static void rp_mmv_nc_launch(const rp_q4_mats & mats, const int8_t * xq, const half2 * xds,
+        const int64_t ne00, const uint32_t waves, const int lpr, cudaStream_t stream) {
+    constexpr int  R     = GLU != 0 ? 1 : 2;
+    constexpr int  W     = 4;
+    const dim3     grid((waves + W - 1) / W, 1, 1);
+    const dim3     block(64, W, 1);
+    constexpr bool RS_OK = WT == GGML_TYPE_Q4_0;
+    static const bool rs_kernel = rp_q4_env("GGML_CUDA_RP_ROWSCALE_KERNEL", 1) != 0;
+    const bool rs = RS_OK && rs_kernel && mats.n > 0 && mats.rs_mask == (1u << mats.n) - 1;
+#define RP_NC_L(L) \
+    if (lpr == L) { \
+        if constexpr (RS_OK) { \
+            if (rs) { rp_mmv_nc<WT, L, R, GLU, NC, true><<<grid, block, 0, stream>>>(mats, xq, xds, (uint32_t) ne00); return; } \
+        } \
+        rp_mmv_nc<WT, L, R, GLU, NC, false><<<grid, block, 0, stream>>>(mats, xq, xds, (uint32_t) ne00); return; \
+    }
+    if constexpr (WT == GGML_TYPE_Q8_0) {
+        RP_NC_L(64) RP_NC_L(32) RP_NC_L(16)
+    } else {
+        RP_NC_L(32) RP_NC_L(16)
+    }
+#undef RP_NC_L
+    GGML_ABORT("rp_mmv_nc: unsupported lpr %d", lpr);
+}
+
+template <ggml_type WT, int GLU = 0>
+static void rp_mmv_id_dedup_launch(const rp_q4_ids & idp, const rp_moe_dedup_meta * meta,
+        const int8_t * xq, const half2 * xds, const int64_t ne00, const uint32_t waves,
+        const uint32_t max_slots, const int lpr, cudaStream_t stream) {
+    constexpr int R = GLU != 0 ? 1 : 2;
+    constexpr int W = 4;
+    const dim3 grid((waves + W - 1) / W, max_slots, 1);
+    const dim3 block(64, W, 1);
+    if (lpr == 64) {
+        rp_mmv_id_dedup<WT, 64, R, GLU><<<grid, block, 0, stream>>>(idp, meta, xq, xds, (uint32_t) ne00);
+    } else if (lpr == 32) {
+        rp_mmv_id_dedup<WT, 32, R, GLU><<<grid, block, 0, stream>>>(idp, meta, xq, xds, (uint32_t) ne00);
+    } else {
+        rp_mmv_id_dedup<WT, 16, R, GLU><<<grid, block, 0, stream>>>(idp, meta, xq, xds, (uint32_t) ne00);
+    }
 }
 
 // lanes per row and chunk-columns in flight. Measured on Gemma 4 / Qwen3 (tg128, 150 W): more lanes per row (more
@@ -780,11 +1624,27 @@ void ggml_cuda_rp_q4_0_mmv_multi(ggml_backend_cuda_context & ctx, const ggml_ten
     rp_mmv_multi_impl(ctx, mms, n, nullptr, nullptr);
 }
 
-// one single-token mat-vec whose result feeds a residual ADD: writes mm + residual to out (the ADD node)
+// one mat-vec (1..8 cols) whose result feeds a residual ADD: writes mm + residual to out (the ADD node)
 void ggml_cuda_rp_q4_0_mmv_add(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const ggml_tensor * residual,
         ggml_tensor * out) {
-    GGML_ASSERT(mm->src[1]->ne[1] == 1 && residual->type == GGML_TYPE_F32 && ggml_nelements(residual) == mm->ne[0]);
+    GGML_ASSERT(residual->type == GGML_TYPE_F32 && ggml_nelements(residual) == ggml_nelements(mm));
     rp_mmv_multi_impl(ctx, &mm, 1, out, residual);
+}
+
+static int rp_pick_nc_lpr(const ggml_type wt, const int64_t ne00, const int64_t total_rows, const int64_t ncols) {
+    static const int env_lpr = rp_q4_env("GGML_CUDA_RP_NC_LPR", 0);
+    if (env_lpr == 16 || env_lpr == 32 || (env_lpr == 64 && wt == GGML_TYPE_Q8_0)) {
+        return env_lpr;
+    }
+    if (wt == GGML_TYPE_Q8_0) {
+        return (ne00 / 32) >= 64 ? 64 : 32;
+    }
+    // For Q4_0/IQ4_NL/Q4_1: wide rows + wide batch (NC >= 6, K >= 4096, M >= 4096) prefer LPR=16 (32 rows/block,
+    // half the LDS barriers and half the L2 activation traffic); narrower shapes prefer LPR=32 (16 rows/block, STEPS=1).
+    if (ncols >= 6 && ne00 >= 4096 && total_rows >= 4096) {
+        return 16;
+    }
+    return 32;
 }
 
 static void rp_mmv_multi_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * const * mms, const int n,
@@ -795,12 +1655,19 @@ static void rp_mmv_multi_impl(ggml_backend_cuda_context & ctx, const ggml_tensor
     const ggml_type     wt   = mms[0]->src[0]->type;
 
     const int64_t ncols = src1->ne[1];
-    GGML_ASSERT(ncols >= 1 && ncols <= 4);
+    GGML_ASSERT(ncols >= 1 && ncols <= 8);
     ggml_cuda_pool_alloc<char> xown(ctx.pool());
     char * xb = rp_quantize_src1(ctx, src1, ne00, ncols, xown);
 
-    int lpr, u;
-    if (wt == GGML_TYPE_Q8_0) {
+    const bool use_nc = ncols > 1 && rp_mmv_planar_nc_ok(wt) && rp_q4_env("GGML_CUDA_RP_NC_LDS", 1) != 0;
+    int lpr = 32, u = 1;
+    if (use_nc) {
+        int64_t total_rows = 0;
+        for (int k = 0; k < n; ++k) {
+            total_rows += mms[k]->src[0]->ne[1];
+        }
+        lpr = rp_pick_nc_lpr(wt, ne00, total_rows, ncols);
+    } else if (wt == GGML_TYPE_Q8_0) {
         rp_pick_shape<GGML_TYPE_Q8_0>(ne00, false, lpr, u);
     } else if (wt == GGML_TYPE_Q4_1) {
         rp_pick_shape<GGML_TYPE_Q4_1>(ne00, false, lpr, u);
@@ -833,7 +1700,7 @@ static void rp_mmv_multi_impl(ggml_backend_cuda_context & ctx, const ggml_tensor
     mats.n = n;
     mats.rs_late = rp_rowscale_late();
     if (out0 != nullptr) {
-        GGML_ASSERT(n == 1 && ncols == 1);
+        GGML_ASSERT(n == 1);
         mats.dst[0] = (float *) out0->data;
         mats.res[0] = (const float *) res0->data;
     }
@@ -841,6 +1708,20 @@ static void rp_mmv_multi_impl(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int8_t * xq  = (const int8_t *) xb;
     const half2  * xds = (const half2 *) (xb + ncols * ne00);
     cudaStream_t stream = ctx.stream();
+    if (use_nc) {
+#define RP_NC_DISPATCH(N) \
+        if (ncols == N) { \
+            if (wt == GGML_TYPE_Q8_0)        rp_mmv_nc_launch<GGML_TYPE_Q8_0, 0, N>(mats, xq, xds, ne00, waves, lpr, stream); \
+            else if (wt == GGML_TYPE_Q4_1)   rp_mmv_nc_launch<GGML_TYPE_Q4_1, 0, N>(mats, xq, xds, ne00, waves, lpr, stream); \
+            else if (wt == GGML_TYPE_IQ4_NL) rp_mmv_nc_launch<GGML_TYPE_IQ4_NL, 0, N>(mats, xq, xds, ne00, waves, lpr, stream); \
+            else                             rp_mmv_nc_launch<GGML_TYPE_Q4_0, 0, N>(mats, xq, xds, ne00, waves, lpr, stream); \
+        }
+        RP_NC_DISPATCH(2) RP_NC_DISPATCH(3) RP_NC_DISPATCH(4)
+        RP_NC_DISPATCH(5) RP_NC_DISPATCH(6) RP_NC_DISPATCH(7) RP_NC_DISPATCH(8)
+#undef RP_NC_DISPATCH
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
 #define RP_MULTI_NC(N) \
     if (ncols == N) { \
         if (wt == GGML_TYPE_Q8_0)        rp_mmv_launch<GGML_TYPE_Q8_0, false, 0, N>(mats, idp, xq, xds, ne00, waves, 1, lpr, u, stream); \
@@ -893,6 +1774,7 @@ void ggml_cuda_rp_q4_0_mmv_id(ggml_backend_cuda_context & ctx, const ggml_tensor
     const uint32_t rows_per_wave = (64 / lpr) * 2;
     rp_q4_ids idp;
     idp.w             = (const uint8_t *) src0->data;
+    idp.w2            = nullptr;
     idp.expert_stride = wt == GGML_TYPE_Q4_K || wt == GGML_TYPE_Q5_K ? (size_t) src0->nb[2] : repack_gcn_nbytes(wt, ne00, ne01);
     idp.ids           = (const int32_t *) ids->data;
     idp.dst           = (float *) mm->data;
@@ -905,6 +1787,23 @@ void ggml_cuda_rp_q4_0_mmv_id(ggml_backend_cuda_context & ctx, const ggml_tensor
     const uint32_t waves = (ne01 + rows_per_wave - 1) / rows_per_wave;
     const int8_t * xq  = (const int8_t *) xb;
     const half2  * xds = (const half2 *) (xb + ncols * ne00);
+
+    if (n_tok >= 2 && rp_mmv_planar_nc_ok(wt)) {
+        ggml_cuda_pool_alloc<rp_moe_dedup_meta> meta_own(ctx.pool());
+        rp_moe_dedup_meta * meta = rp_moe_dedup_prepare(ctx, ids, src0->ne[2], meta_own);
+        if (meta != nullptr) {
+            const int dlpr = lpr < 16 ? 16 : lpr;
+            const uint32_t drpw   = (64 / dlpr) * 2;
+            const uint32_t dwaves = (ne01 + drpw - 1) / drpw;
+            if (wt == GGML_TYPE_Q8_0)        rp_mmv_id_dedup_launch<GGML_TYPE_Q8_0, 0>(idp, meta, xq, xds, ne00, dwaves, (uint32_t) (n_used * n_tok), dlpr, ctx.stream());
+            else if (wt == GGML_TYPE_Q4_1)   rp_mmv_id_dedup_launch<GGML_TYPE_Q4_1, 0>(idp, meta, xq, xds, ne00, dwaves, (uint32_t) (n_used * n_tok), dlpr, ctx.stream());
+            else if (wt == GGML_TYPE_IQ4_NL) rp_mmv_id_dedup_launch<GGML_TYPE_IQ4_NL, 0>(idp, meta, xq, xds, ne00, dwaves, (uint32_t) (n_used * n_tok), dlpr, ctx.stream());
+            else                             rp_mmv_id_dedup_launch<GGML_TYPE_Q4_0, 0>(idp, meta, xq, xds, ne00, dwaves, (uint32_t) (n_used * n_tok), dlpr, ctx.stream());
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
+
     if (wt == GGML_TYPE_Q8_0) {
         rp_mmv_launch<GGML_TYPE_Q8_0, true>(mats, idp, xq, xds, ne00, waves, (uint32_t) (n_used * n_tok), lpr, u, ctx.stream());
     } else if (wt == GGML_TYPE_Q4_1) {
@@ -928,20 +1827,63 @@ bool ggml_cuda_rp_glu_enabled() {
     return on && ggml_cuda_rp_q4_0_mmv_enabled();
 }
 
-// glu = act(gate) * up for one token, gate/up repacked Q4_0/Q8_0 of the same shape sharing src1; act: 1 SwiGLU, 2 GeGLU
+bool ggml_cuda_rp_glu_nc_enabled() {
+    static const bool on = rp_q4_env("GGML_CUDA_RP_GLU_NC", 1) != 0;
+    return on && ggml_cuda_rp_q4_0_mmv_enabled();
+}
+
+// glu = act(gate) * up for 1..8 tokens, gate/up repacked Q4_0/Q8_0/IQ4_NL of the same shape sharing src1; act: 1 SwiGLU, 2 GeGLU
 void ggml_cuda_rp_mmv_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
         ggml_tensor * glu, const int act) {
-    const ggml_tensor * src1 = gate->src[1];
-    const int64_t       ne00 = gate->src[0]->ne[0];
-    const int64_t       ne01 = gate->src[0]->ne[1];
-    const ggml_type     wt   = gate->src[0]->type;
+    const ggml_tensor * src1  = gate->src[1];
+    const int64_t       ne00  = gate->src[0]->ne[0];
+    const int64_t       ne01  = gate->src[0]->ne[1];
+    const int64_t       ncols = src1->ne[1];
+    const ggml_type     wt    = gate->src[0]->type;
     GGML_ASSERT(up->src[1] == src1 && up->src[0]->type == wt && up->src[0]->ne[0] == ne00 && up->src[0]->ne[1] == ne01);
     GGML_ASSERT(act == 1 || act == 2);
-    GGML_ASSERT(src1->ne[1] == 1);
+    GGML_ASSERT(ncols >= 1 && ncols <= 8);
     GGML_ASSERT(wt == GGML_TYPE_Q4_0 || wt == GGML_TYPE_Q8_0 || wt == GGML_TYPE_IQ4_NL);   // the fusion matcher keeps other types out
 
     ggml_cuda_pool_alloc<char> xown(ctx.pool());
-    char * xb = rp_quantize_src1(ctx, src1, ne00, 1, xown);
+    char * xb = rp_quantize_src1(ctx, src1, ne00, ncols, xown);
+
+    rp_q4_mats mats = {};
+    mats.w[0]   = (const uint8_t *) gate->src[0]->data;
+    mats.w[1]   = (const uint8_t *) up->src[0]->data;
+    mats.dst[0] = (float *) glu->data;
+    mats.ne01[0] = mats.ne01[1] = (uint32_t) ne01;
+    mats.n = 2;
+    mats.rs_mask = (ggml_cuda_repack_is_rowscale(gate->src[0]) ? 1u : 0u) | (ggml_cuda_repack_is_rowscale(up->src[0]) ? 2u : 0u);
+    mats.rs_late = rp_rowscale_late();
+    const int8_t * xq  = (const int8_t *) xb;
+    const half2  * xds = (const half2 *) (xb + ncols * ne00);
+    cudaStream_t stream = ctx.stream();
+
+    if (ncols > 1) {
+        const int lpr = rp_pick_nc_lpr(wt, ne00, ne01, ncols);
+        const uint32_t rows_per_wave = (64 / lpr) * 1;
+        const uint32_t waves = (ne01 + rows_per_wave - 1) / rows_per_wave;
+        mats.wave_end[0] = waves;
+#define RP_GLU_NC_DISPATCH(N) \
+        if (ncols == N) { \
+            if (wt == GGML_TYPE_Q8_0) { \
+                if (act == 1) rp_mmv_nc_launch<GGML_TYPE_Q8_0, 1, N>(mats, xq, xds, ne00, waves, lpr, stream); \
+                else          rp_mmv_nc_launch<GGML_TYPE_Q8_0, 2, N>(mats, xq, xds, ne00, waves, lpr, stream); \
+            } else if (wt == GGML_TYPE_IQ4_NL) { \
+                if (act == 1) rp_mmv_nc_launch<GGML_TYPE_IQ4_NL, 1, N>(mats, xq, xds, ne00, waves, lpr, stream); \
+                else          rp_mmv_nc_launch<GGML_TYPE_IQ4_NL, 2, N>(mats, xq, xds, ne00, waves, lpr, stream); \
+            } else { \
+                if (act == 1) rp_mmv_nc_launch<GGML_TYPE_Q4_0, 1, N>(mats, xq, xds, ne00, waves, lpr, stream); \
+                else          rp_mmv_nc_launch<GGML_TYPE_Q4_0, 2, N>(mats, xq, xds, ne00, waves, lpr, stream); \
+            } \
+        }
+        RP_GLU_NC_DISPATCH(2) RP_GLU_NC_DISPATCH(3) RP_GLU_NC_DISPATCH(4)
+        RP_GLU_NC_DISPATCH(5) RP_GLU_NC_DISPATCH(6) RP_GLU_NC_DISPATCH(7) RP_GLU_NC_DISPATCH(8)
+#undef RP_GLU_NC_DISPATCH
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
 
     int lpr, u;
     if (wt == GGML_TYPE_Q8_0) {
@@ -955,20 +1897,9 @@ void ggml_cuda_rp_mmv_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * g
         lpr = 32;   // GLU instances exist for 64/32 lanes only
     }
     const uint32_t rows_per_wave = (64 / lpr) * 1;   // R = 1 in GLU mode
-    rp_q4_mats mats = {};
-    mats.w[0]   = (const uint8_t *) gate->src[0]->data;
-    mats.w[1]   = (const uint8_t *) up->src[0]->data;
-    mats.dst[0] = (float *) glu->data;
-    mats.ne01[0] = mats.ne01[1] = (uint32_t) ne01;
     const uint32_t waves = (ne01 + rows_per_wave - 1) / rows_per_wave;
     mats.wave_end[0] = waves;
-    mats.n = 2;
-    mats.rs_mask = (ggml_cuda_repack_is_rowscale(gate->src[0]) ? 1u : 0u) | (ggml_cuda_repack_is_rowscale(up->src[0]) ? 2u : 0u);
-    mats.rs_late = rp_rowscale_late();
     const rp_q4_ids idp = {};
-    const int8_t * xq  = (const int8_t *) xb;
-    const half2  * xds = (const half2 *) (xb + ne00);
-    cudaStream_t stream = ctx.stream();
     if (wt == GGML_TYPE_Q8_0) {
         if (act == 1) rp_mmv_launch<GGML_TYPE_Q8_0, false, 1>(mats, idp, xq, xds, ne00, waves, 1, lpr, u, stream);
         else          rp_mmv_launch<GGML_TYPE_Q8_0, false, 2>(mats, idp, xq, xds, ne00, waves, 1, lpr, u, stream);
@@ -982,7 +1913,7 @@ void ggml_cuda_rp_mmv_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * g
     CUDA_CHECK(cudaGetLastError());
 }
 
-// MoE, one token: act(gate_exps[e] x) * (up_exps[e] x) for every used expert in one launch, written to glu [ne01, n_used]
+// MoE, 1..8 tokens: act(gate_exps[e] x) * (up_exps[e] x) for every used expert in one launch, written to glu [ne01, n_used, n_tok]
 void ggml_cuda_rp_mmv_glu_id(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
         ggml_tensor * glu, const int act) {
     const ggml_tensor * src0 = gate->src[0];
@@ -991,13 +1922,15 @@ void ggml_cuda_rp_mmv_glu_id(ggml_backend_cuda_context & ctx, const ggml_tensor 
     const int64_t ne00   = src0->ne[0];
     const int64_t ne01   = src0->ne[1];
     const int64_t n_used = ids->ne[0];
+    const int64_t n_tok  = ids->ne[1];
+    const int64_t ncols  = src1->ne[1] * n_tok;
     const ggml_type wt   = src0->type;
     GGML_ASSERT(up->src[1] == src1 && up->src[2] == ids && up->src[0]->type == wt && ggml_are_same_shape(up->src[0], src0));
     GGML_ASSERT(wt == GGML_TYPE_Q4_0 || wt == GGML_TYPE_Q8_0 || wt == GGML_TYPE_IQ4_NL);
     GGML_ASSERT(act == 1 || act == 2);
 
     ggml_cuda_pool_alloc<char> xown(ctx.pool());
-    char * xb = rp_quantize_src1(ctx, src1, ne00, src1->ne[1], xown);
+    char * xb = rp_quantize_src1(ctx, src1, ne00, ncols, xown);
 
     int lpr, u;
     if (wt == GGML_TYPE_Q8_0) {
@@ -1035,17 +1968,43 @@ void ggml_cuda_rp_mmv_glu_id(ggml_backend_cuda_context & ctx, const ggml_tensor 
     const rp_q4_mats mats = {};
     const uint32_t waves = (ne01 + rows_per_wave - 1) / rows_per_wave;
     const int8_t * xq  = (const int8_t *) xb;
-    const half2  * xds = (const half2 *) (xb + src1->ne[1] * ne00);
+    const half2  * xds = (const half2 *) (xb + ncols * ne00);
     cudaStream_t stream = ctx.stream();
+
+    if (n_tok >= 2) {
+        ggml_cuda_pool_alloc<rp_moe_dedup_meta> meta_own(ctx.pool());
+        rp_moe_dedup_meta * meta = rp_moe_dedup_prepare(ctx, ids, src0->ne[2], meta_own);
+        if (meta != nullptr) {
+            static const int dedup_glu_lpr_env = rp_q4_env("GGML_CUDA_RP_GLU_ID_DEDUP_LPR", 0);
+            const int dlpr = (dedup_glu_lpr_env == 64 || dedup_glu_lpr_env == 32)
+                ? dedup_glu_lpr_env
+                : ((wt != GGML_TYPE_Q8_0 && ne00 <= 4096) ? 32 : lpr);
+            const uint32_t drpw   = (64 / dlpr) * 1;
+            const uint32_t dwaves = (ne01 + drpw - 1) / drpw;
+            if (wt == GGML_TYPE_Q8_0) {
+                if (act == 1) rp_mmv_id_dedup_launch<GGML_TYPE_Q8_0, 1>(idp, meta, xq, xds, ne00, dwaves, (uint32_t) (n_used * n_tok), dlpr, stream);
+                else          rp_mmv_id_dedup_launch<GGML_TYPE_Q8_0, 2>(idp, meta, xq, xds, ne00, dwaves, (uint32_t) (n_used * n_tok), dlpr, stream);
+            } else if (wt == GGML_TYPE_IQ4_NL) {
+                if (act == 1) rp_mmv_id_dedup_launch<GGML_TYPE_IQ4_NL, 1>(idp, meta, xq, xds, ne00, dwaves, (uint32_t) (n_used * n_tok), dlpr, stream);
+                else          rp_mmv_id_dedup_launch<GGML_TYPE_IQ4_NL, 2>(idp, meta, xq, xds, ne00, dwaves, (uint32_t) (n_used * n_tok), dlpr, stream);
+            } else {
+                if (act == 1) rp_mmv_id_dedup_launch<GGML_TYPE_Q4_0, 1>(idp, meta, xq, xds, ne00, dwaves, (uint32_t) (n_used * n_tok), dlpr, stream);
+                else          rp_mmv_id_dedup_launch<GGML_TYPE_Q4_0, 2>(idp, meta, xq, xds, ne00, dwaves, (uint32_t) (n_used * n_tok), dlpr, stream);
+            }
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
+
     if (wt == GGML_TYPE_Q8_0) {
-        if (act == 1) rp_mmv_launch<GGML_TYPE_Q8_0, true, 1>(mats, idp, xq, xds, ne00, waves, (uint32_t) n_used, lpr, u, stream);
-        else          rp_mmv_launch<GGML_TYPE_Q8_0, true, 2>(mats, idp, xq, xds, ne00, waves, (uint32_t) n_used, lpr, u, stream);
+        if (act == 1) rp_mmv_launch<GGML_TYPE_Q8_0, true, 1>(mats, idp, xq, xds, ne00, waves, (uint32_t) (n_used * n_tok), lpr, u, stream);
+        else          rp_mmv_launch<GGML_TYPE_Q8_0, true, 2>(mats, idp, xq, xds, ne00, waves, (uint32_t) (n_used * n_tok), lpr, u, stream);
     } else if (wt == GGML_TYPE_IQ4_NL) {
-        if (act == 1) rp_mmv_launch<GGML_TYPE_IQ4_NL, true, 1>(mats, idp, xq, xds, ne00, waves, (uint32_t) n_used, lpr, u, stream);
-        else          rp_mmv_launch<GGML_TYPE_IQ4_NL, true, 2>(mats, idp, xq, xds, ne00, waves, (uint32_t) n_used, lpr, u, stream);
+        if (act == 1) rp_mmv_launch<GGML_TYPE_IQ4_NL, true, 1>(mats, idp, xq, xds, ne00, waves, (uint32_t) (n_used * n_tok), lpr, u, stream);
+        else          rp_mmv_launch<GGML_TYPE_IQ4_NL, true, 2>(mats, idp, xq, xds, ne00, waves, (uint32_t) (n_used * n_tok), lpr, u, stream);
     } else {
-        if (act == 1) rp_mmv_launch<GGML_TYPE_Q4_0, true, 1>(mats, idp, xq, xds, ne00, waves, (uint32_t) n_used, lpr, u, stream);
-        else          rp_mmv_launch<GGML_TYPE_Q4_0, true, 2>(mats, idp, xq, xds, ne00, waves, (uint32_t) n_used, lpr, u, stream);
+        if (act == 1) rp_mmv_launch<GGML_TYPE_Q4_0, true, 1>(mats, idp, xq, xds, ne00, waves, (uint32_t) (n_used * n_tok), lpr, u, stream);
+        else          rp_mmv_launch<GGML_TYPE_Q4_0, true, 2>(mats, idp, xq, xds, ne00, waves, (uint32_t) (n_used * n_tok), lpr, u, stream);
     }
     CUDA_CHECK(cudaGetLastError());
 }

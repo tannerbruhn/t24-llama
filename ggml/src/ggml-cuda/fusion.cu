@@ -2710,10 +2710,10 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
     return idxs[3] - i;
 }
 
-// gfx906 repack: gate and up mat-vecs (one token, repacked Q4_0/Q8_0, shared src1) followed by their SwiGLU/GeGLU,
-// as one launch that writes the GLU output. Either matmul order; the GLU names which one is the gate.
+// gfx906 repack: gate and up mat-vecs (1..8 tokens, repacked Q4_0/Q8_0/IQ4_NL, shared src1) followed by their
+// SwiGLU/GeGLU, as one launch that writes the GLU output. Either matmul order; the GLU names which one is the gate.
 static int ggml_cuda_try_fuse_rp_glu(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
-    if (!ggml_cuda_rp_glu_enabled() || i + 2 >= cgraph->n_nodes || !cuda_ctx->stream_context().concurrent_events.empty()) {
+    if (i + 2 >= cgraph->n_nodes || !cuda_ctx->stream_context().concurrent_events.empty()) {
         return 0;
     }
     const ggml_tensor * a   = cgraph->nodes[i];
@@ -2722,7 +2722,12 @@ static int ggml_cuda_try_fuse_rp_glu(ggml_backend_cuda_context * cuda_ctx, ggml_
     if (a->op != GGML_OP_MUL_MAT || b->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU) {
         return 0;
     }
-    if (!ggml_cuda_rp_q4_0_mmv_supported(a) || !ggml_cuda_rp_q4_0_mmv_supported(b) || a->src[1] != b->src[1] || a->src[1]->ne[1] != 1 ||
+    const int64_t ncols = a->src[1]->ne[1];
+    if (ncols == 1 ? !ggml_cuda_rp_glu_enabled() : !ggml_cuda_rp_glu_nc_enabled()) {
+        return 0;
+    }
+    if (!ggml_cuda_rp_q4_0_mmv_supported(a) || !ggml_cuda_rp_q4_0_mmv_supported(b) || a->src[1] != b->src[1] ||
+            ncols < 1 || ncols > ggml_cuda_rp_mmv_max_cols() ||
             (a->src[0]->type != GGML_TYPE_Q4_0 && a->src[0]->type != GGML_TYPE_Q8_0 && a->src[0]->type != GGML_TYPE_IQ4_NL) ||
             ggml_get_src_scale(a, 0) != nullptr || ggml_get_src_scale(b, 0) != nullptr ||
             a->src[0]->type != b->src[0]->type || !ggml_are_same_shape(a->src[0], b->src[0])) {
@@ -2731,7 +2736,7 @@ static int ggml_cuda_try_fuse_rp_glu(ggml_backend_cuda_context * cuda_ctx, ggml_
     const ggml_glu_op op = ggml_get_glu_op(glu);
     const int act = op == GGML_GLU_OP_SWIGLU ? 1 : op == GGML_GLU_OP_GEGLU ? 2 : 0;
     if (act == 0 || ggml_get_op_params_i32(glu, 1) != 0 || glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) ||
-            ggml_nelements(glu) != a->src[0]->ne[1]) {
+            !ggml_are_same_shape(glu, a)) {
         return 0;
     }
     const ggml_tensor * gate = glu->src[0];
@@ -2751,8 +2756,8 @@ static int ggml_cuda_try_fuse_rp_glu(ggml_backend_cuda_context * cuda_ctx, ggml_
     return 2;
 }
 
-// gfx906 repack, MoE: gate and up expert mat-vecs (one token, repacked Q4_0/Q8_0, same ids and src1) and their
-// SwiGLU/GeGLU as one launch writing the GLU output [ne01, n_used]. Either matmul order.
+// gfx906 repack, MoE: gate and up expert mat-vecs (1..8 tokens, repacked Q4_0/Q8_0/IQ4_NL, same ids and src1) and
+// their SwiGLU/GeGLU as one launch writing the GLU output [ne01, n_used, n_tok]. Either matmul order.
 static int ggml_cuda_try_fuse_rp_glu_id(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (!ggml_cuda_rp_glu_id_enabled() || i + 2 >= cgraph->n_nodes || !cuda_ctx->stream_context().concurrent_events.empty()) {
         return 0;
@@ -2765,7 +2770,7 @@ static int ggml_cuda_try_fuse_rp_glu_id(ggml_backend_cuda_context * cuda_ctx, gg
     }
     const ggml_type wt = a->src[0]->type;
     if ((wt != GGML_TYPE_Q4_0 && wt != GGML_TYPE_Q8_0 && wt != GGML_TYPE_IQ4_NL) || b->src[0]->type != wt ||
-            !ggml_cuda_rp_q4_0_mmv_id_supported(a) || !ggml_cuda_rp_q4_0_mmv_id_supported(b) ||
+            !ggml_cuda_rp_q4_0_mmv_id_mt_supported(a) || !ggml_cuda_rp_q4_0_mmv_id_mt_supported(b) ||
             a->src[1] != b->src[1] || a->src[2] != b->src[2] || !ggml_are_same_shape(a->src[0], b->src[0]) ||
             ggml_get_src_scale(a, 0) != nullptr || ggml_get_src_scale(b, 0) != nullptr) {
         return 0;
@@ -2977,15 +2982,44 @@ static int ggml_cuda_try_fuse_rp_down_red(ggml_backend_cuda_context * cuda_ctx, 
     return 0;
 }
 
-// gfx906 repack: a single-token mat-vec (o_proj, down) and the residual ADD that consumes it, as one launch.
+static bool ggml_cuda_rp_glu_alloc_matches(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
+    if (glu->op != GGML_OP_GLU) {
+        return false;
+    }
+    const bool is_dense = up->op == GGML_OP_MUL_MAT && gate->op == GGML_OP_MUL_MAT;
+    const bool is_id    = up->op == GGML_OP_MUL_MAT_ID && gate->op == GGML_OP_MUL_MAT_ID;
+    if (!is_dense && !is_id) {
+        return false;
+    }
+    const ggml_tensor * w_up   = up->src[0];
+    const ggml_tensor * w_gate = gate->src[0];
+    if (!ggml_cuda_rp_gemm_glu_type_ok(w_up->type) || w_gate->type != w_up->type ||
+            !ggml_cuda_repack_mul_mat_should_fire(w_up) || !ggml_cuda_repack_mul_mat_should_fire(w_gate) ||
+            up->src[1] != gate->src[1] || !ggml_are_same_shape(w_up, w_gate) ||
+            ggml_get_src_scale(up, 0) != nullptr || ggml_get_src_scale(gate, 0) != nullptr) {
+        return false;
+    }
+    if (is_id && up->src[2] != gate->src[2]) {
+        return false;
+    }
+    const ggml_glu_op op = ggml_get_glu_op(glu);
+    return (op == GGML_GLU_OP_SWIGLU || op == GGML_GLU_OP_GEGLU) && ggml_get_op_params_i32(glu, 1) == 0 &&
+           glu->type == GGML_TYPE_F32 && ggml_is_contiguous(glu) && ggml_are_same_shape(glu, up);
+}
+
+// gfx906 repack: a mat-vec (1..8 tokens, o_proj / down) and the residual ADD that consumes it, as one launch.
 // The ADD may be in place on the residual: each output element is read and written by the same lane.
 static int ggml_cuda_try_fuse_rp_add(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (!ggml_cuda_rp_add_enabled() || !cuda_ctx->stream_context().concurrent_events.empty()) {
         return 0;
     }
     const ggml_tensor * mm = cgraph->nodes[i];
-    if (!ggml_cuda_rp_q4_0_mmv_supported(mm) || mm->src[1]->ne[1] != 1 || ggml_get_src_scale(mm, 0) != nullptr ||
+    if (!ggml_cuda_rp_q4_0_mmv_supported(mm) || ggml_get_src_scale(mm, 0) != nullptr ||
             !ggml_is_contiguous(mm)) {
+        return 0;
+    }
+    const ggml_type wt = mm->src[0]->type;
+    if (mm->src[1]->ne[1] > 1 && wt != GGML_TYPE_Q4_0 && wt != GGML_TYPE_IQ4_NL && wt != GGML_TYPE_Q4_1 && wt != GGML_TYPE_Q8_0) {
         return 0;
     }
     int j = i + 1;
@@ -4116,8 +4150,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             ggml_tensor * up   = glu->src[1];
             const bool ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) || (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
             if (ok && (ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device) ||
-                    ggml_cuda_rp_gemm_glu_matches_dense(up, gate, glu) ||
-                    ggml_cuda_rp_gemm_glu_matches_id(up, gate, glu))) {
+                    ggml_cuda_rp_glu_alloc_matches(up, gate, glu))) {
                 add_alloc_deps(i, i + 2);
                 i += 2;
                 continue;

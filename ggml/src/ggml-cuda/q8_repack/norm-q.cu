@@ -11,10 +11,14 @@ template <int BS, int VPT>
 static __global__ void __launch_bounds__(BS) rp_rms_norm_mul_q(const float * __restrict__ x, const float * __restrict__ mul,
         float * __restrict__ dst, int8_t * __restrict__ q, half2 * __restrict__ ds, const int ncols, const float eps) {
     __shared__ float s_sum[32];
-    const int tid    = threadIdx.x;
-    const int ncols4 = ncols / 4;
-    const float4 * x4   = (const float4 *) x;
+    const int    tid    = threadIdx.x;
+    const size_t row    = (size_t) blockIdx.x;
+    const int    ncols4 = ncols / 4;
+    const float4 * x4   = (const float4 *) (x + row * (size_t) ncols);
     const float4 * mul4 = (const float4 *) mul;
+    float4 *       dst4 = (float4 *) (dst + row * (size_t) ncols);
+    char4 *        q4   = (char4 *) (q + row * (size_t) ncols);
+    half2 *        dsr  = ds + row * (size_t) (ncols / 32);
 
     float4 xs[VPT];
     float  tmp = 0.0f;
@@ -41,7 +45,7 @@ static __global__ void __launch_bounds__(BS) rp_rms_norm_mul_q(const float * __r
             r.y *= m.y;
             r.z *= m.z;
             r.w *= m.w;
-            ((float4 *) dst)[i] = r;
+            dst4[i] = r;
         }
         // quantize exactly as rp_q4_0_quantize_x: d = amax/127, q = round(v/d), integer sum of q (int16)
         float amax = fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w)));
@@ -69,12 +73,12 @@ static __global__ void __launch_bounds__(BS) rp_rms_norm_mul_q(const float * __r
 #endif
         }
         if (active) {
-            ((char4 *) q)[i] = qv;
+            q4[i] = qv;
             if ((tid & 7) == 0) {
                 half2 o;
                 *reinterpret_cast<__half *>(&o) = __float2half(d);
                 *(reinterpret_cast<int16_t *>(&o) + 1) = (int16_t) sq;
-                ds[i >> 3] = o;
+                dsr[i >> 3] = o;
             }
         }
     }
@@ -92,8 +96,9 @@ bool ggml_cuda_rp_try_rms_norm_mul_q(ggml_backend_cuda_context & ctx, const ggml
         return false;
     }
     const int64_t ncols = x->ne[0];
-    if (ggml_nrows(x) != 1 || ggml_nrows(w) != 1 || w->ne[0] != ncols || ncols % 32 != 0 ||
-            !ggml_is_contiguous(x) || !ggml_is_contiguous(w) || !ggml_is_contiguous(mul) || ggml_nrows(mul) != 1 ||
+    const int64_t nrows = ggml_nrows(x);
+    if (nrows < 1 || nrows > ggml_cuda_rp_mmv_max_cols() || ggml_nrows(w) != 1 || w->ne[0] != ncols || ncols % 32 != 0 ||
+            !ggml_is_contiguous(x) || !ggml_is_contiguous(w) || !ggml_is_contiguous(mul) || ggml_nrows(mul) != nrows ||
             (uintptr_t) x->data % 16 != 0 || (uintptr_t) w->data % 16 != 0 || (uintptr_t) mul->data % 16 != 0) {
         return false;
     }
@@ -101,30 +106,31 @@ bool ggml_cuda_rp_try_rms_norm_mul_q(ggml_backend_cuda_context & ctx, const ggml
     if (n4 > 4096) {
         return false;   // upstream's non-vectorized path; not mirrored
     }
-    char * xb = ggml_cuda_rp_xcache_claim(ctx, mul, ncols);
+    char * xb = ggml_cuda_rp_xcache_claim(ctx, mul, ncols, nrows);
     if (xb == nullptr) {
         return false;
     }
     float eps;
     memcpy(&eps, rms->op_params, sizeof(float));
     int8_t * q  = (int8_t *) xb;
-    half2  * ds = (half2 *) (xb + ncols);
+    half2  * ds = (half2 *) (xb + nrows * ncols);
     cudaStream_t st = ctx.stream();
     const float * xd = (const float *) x->data;
     const float * wd = (const float *) w->data;
     float *       dd = (float *) mul->data;
+    const unsigned grid = (unsigned) nrows;
     if (n4 <= 32) {
-        rp_rms_norm_mul_q<32,   1><<<1, 32,   0, st>>>(xd, wd, dd, q, ds, (int) ncols, eps);
+        rp_rms_norm_mul_q<32,   1><<<grid, 32,   0, st>>>(xd, wd, dd, q, ds, (int) ncols, eps);
     } else if (n4 <= 128) {
-        rp_rms_norm_mul_q<128,  1><<<1, 128,  0, st>>>(xd, wd, dd, q, ds, (int) ncols, eps);
+        rp_rms_norm_mul_q<128,  1><<<grid, 128,  0, st>>>(xd, wd, dd, q, ds, (int) ncols, eps);
     } else if (n4 <= 256) {
-        rp_rms_norm_mul_q<256,  1><<<1, 256,  0, st>>>(xd, wd, dd, q, ds, (int) ncols, eps);
+        rp_rms_norm_mul_q<256,  1><<<grid, 256,  0, st>>>(xd, wd, dd, q, ds, (int) ncols, eps);
     } else if (n4 <= 512) {
-        rp_rms_norm_mul_q<512,  1><<<1, 512,  0, st>>>(xd, wd, dd, q, ds, (int) ncols, eps);
+        rp_rms_norm_mul_q<512,  1><<<grid, 512,  0, st>>>(xd, wd, dd, q, ds, (int) ncols, eps);
     } else if (n4 <= 1024) {
-        rp_rms_norm_mul_q<1024, 1><<<1, 1024, 0, st>>>(xd, wd, dd, q, ds, (int) ncols, eps);
+        rp_rms_norm_mul_q<1024, 1><<<grid, 1024, 0, st>>>(xd, wd, dd, q, ds, (int) ncols, eps);
     } else {
-        rp_rms_norm_mul_q<1024, 4><<<1, 1024, 0, st>>>(xd, wd, dd, q, ds, (int) ncols, eps);
+        rp_rms_norm_mul_q<1024, 4><<<grid, 1024, 0, st>>>(xd, wd, dd, q, ds, (int) ncols, eps);
     }
     CUDA_CHECK(cudaGetLastError());
     return true;
