@@ -2593,6 +2593,44 @@ static void ggml_cuda_gather_gdn_prologue(ggml_cgraph * cgraph, int gdn_idx, ggm
     }
 }
 
+// Gather [rms_norm, mul_w] right in front of [silu, mul_g] for GDN build_norm_gated when wqkv_gate sits between them.
+static void ggml_cuda_gather_gdn_norm_gated(ggml_cgraph * cgraph, int mul_idx, ggml_backend_graph_optimize_params * params) {
+    ggml_tensor * mul_g = cgraph->nodes[mul_idx];
+    if (mul_g->op != GGML_OP_MUL || mul_idx < 3) {
+        return;
+    }
+    const ggml_tensor * a = mul_g->src[0];
+    const ggml_tensor * b = mul_g->src[1];
+    const ggml_tensor * silu  = (a && a->op == GGML_OP_UNARY && ggml_get_unary_op(a) == GGML_UNARY_OP_SILU) ? a :
+                                (b && b->op == GGML_OP_UNARY && ggml_get_unary_op(b) == GGML_UNARY_OP_SILU) ? b : nullptr;
+    const ggml_tensor * mul_w = silu == a ? b : a;
+    if (silu == nullptr || mul_w == nullptr || mul_w->op != GGML_OP_MUL) {
+        return;
+    }
+    const ggml_tensor * rms = mul_w->src[0]->op == GGML_OP_RMS_NORM ? mul_w->src[0] :
+                              mul_w->src[1]->op == GGML_OP_RMS_NORM ? mul_w->src[1] : nullptr;
+    if (rms == nullptr || (rms->ne[0] != 128 && rms->ne[0] != 256)) {
+        return;
+    }
+    const int silu_idx = ggml_cuda_node_idx(cgraph, silu, std::max(0, mul_idx - 8), mul_idx);
+    if (silu_idx < 0) {
+        return;
+    }
+    const int mul_w_idx = ggml_cuda_node_idx(cgraph, mul_w, std::max(0, silu_idx - 32), silu_idx);
+    if (mul_w_idx < 0) {
+        return;
+    }
+    const int rms_idx = ggml_cuda_node_idx(cgraph, rms, std::max(0, mul_w_idx - 8), mul_w_idx);
+    if (rms_idx < 0 || mul_w_idx + 1 == silu_idx) {
+        return; // already adjacent or not found
+    }
+    std::vector<int> moved = { rms_idx, mul_w_idx };
+    if (ggml_cuda_gather_nodes(cgraph, moved, silu_idx, nullptr)) {
+        params->add_alloc_dep(params->user_data, rms->src[0], mul_g);
+        params->add_alloc_dep(params->user_data, silu->src[0], mul_g);
+    }
+}
+
 static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     switch (cgraph->nodes[i]->op) {
         case GGML_OP_CONCAT:
@@ -3910,6 +3948,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_cuda_gather_ssm_conv_state(cgraph, i, params);
         ggml_cuda_gather_gdn_prologue(cgraph, i, params);
+        ggml_cuda_gather_gdn_norm_gated(cgraph, i, params);
     }
     for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
         if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID) {

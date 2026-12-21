@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "fattn-tile.cuh"
+#include "fattn-gqa-wave64.cuh"
 
 template <ggml_type type_K, ggml_type type_V>
 static void ggml_cuda_flash_attn_ext_tile_switch_head_size(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -64,6 +65,11 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor 
     const ggml_tensor * V = dst->src[2];
 
 #if defined(GGML_USE_HIP)
+    // GCN: zero-LDS, zero-barrier, pure-DPP wave64 GQA decode path for Q4_0 / Q8_0 / F16 KV.
+    if (ggml_cuda_fattn_gqa_wave64_try(ctx, dst)) {
+        return;
+    }
+
     // GCN: native Q8_0 / Q4_0 KV tile path (dequantize in-register during LDS tile load) so GQA-grouped
     // decode and small-batch verify read quantized KV caches directly with zero FP16 scratch conversion.
     // Large prefill batches (Q->ne[1] > qkv_max_q) keep the 1x F16 conversion path which reuses F16 across all Q tiles.
