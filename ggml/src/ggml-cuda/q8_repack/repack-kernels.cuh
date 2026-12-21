@@ -573,14 +573,29 @@ static __device__ void mmq_gemm_repacked_impl(
         const int32_t * __restrict__ ids_src1, const int32_t * __restrict__ ids_dst,
         const int32_t * __restrict__ expert_bounds, const int32_t * __restrict__ tile_off,
         const repack_tile_meta * __restrict__ tile_meta,
-        const uint32_t n_expert, const size_t expert_stride, const uint32_t dst_s1) {
+        const uint32_t n_expert, const size_t expert_stride, const uint32_t dst_s1,
+        const uint32_t swz = 0) {
 #if defined(GGML_USE_HIP) && defined(__gfx906__)
     const int t  = threadIdx.x + threadIdx.y * blockDim.x;
     const int tx = threadIdx.x;
     const int ty = threadIdx.y;
-    const uint32_t row0 = blockIdx.x * MMQ_RP_Q8_BM;
     constexpr uint32_t BN = CW * TN_;
-    uint32_t tok0 = blockIdx.y * BN;
+    uint32_t bx = blockIdx.x;
+    uint32_t by = blockIdx.y;
+    if constexpr (!HAS_IDS) {
+        if (swz > 1 && gridDim.x > 1 && gridDim.y > 1) {
+            const uint32_t lin           = blockIdx.y * gridDim.x + blockIdx.x;
+            const uint32_t tiles_per_grp = swz * gridDim.y;
+            const uint32_t grp_id        = lin / tiles_per_grp;
+            const uint32_t grp_rem       = lin % tiles_per_grp;
+            const uint32_t first_m       = grp_id * swz;
+            const uint32_t grp_m         = min(swz, gridDim.x - first_m);
+            bx = first_m + (grp_rem % grp_m);
+            by = grp_rem / grp_m;
+        }
+    }
+    const uint32_t row0 = bx * MMQ_RP_Q8_BM;
+    uint32_t tok0 = by * BN;
     uint32_t a_base = 0, a_end = 0;
     if constexpr (HAS_IDS) {
         if (blockIdx.y >= (uint32_t) tile_off[n_expert]) {
@@ -592,6 +607,7 @@ static __device__ void mmq_gemm_repacked_impl(
         a_end  = (uint32_t) expert_bounds[e + 1];
         wbase += e * expert_stride;
         tok0   = 0;
+        GGML_UNUSED(swz);
     } else {
         GGML_UNUSED_VARS(ids_src1, ids_dst, expert_bounds, tile_off, tile_meta, n_expert, expert_stride);
     }
@@ -999,13 +1015,14 @@ static __global__ void __launch_bounds__(64 * NRL, 2) mmq_gemm_repacked(
         const int32_t * __restrict__ ids_src1, const int32_t * __restrict__ ids_dst,
         const int32_t * __restrict__ expert_bounds, const int32_t * __restrict__ tile_off,
         const repack_tile_meta * __restrict__ tile_meta,
-        const uint32_t n_expert, const size_t expert_stride, const uint32_t dst_s1) {
+        const uint32_t n_expert, const size_t expert_stride, const uint32_t dst_s1,
+        const uint32_t swz = 0) {
 #if defined(GGML_USE_HIP) && defined(__gfx906__)
     mmq_gemm_repacked_impl<WT, HAS_IDS, 64, TN_, NRL>(
         wbase, xq, y, ne0, ne1, n_tok, ids_src1, ids_dst,
-        expert_bounds, tile_off, tile_meta, n_expert, expert_stride, dst_s1);
+        expert_bounds, tile_off, tile_meta, n_expert, expert_stride, dst_s1, swz);
 #else
-    GGML_UNUSED_VARS(wbase, xq, y, ne0, ne1, n_tok, ids_src1, ids_dst, expert_bounds, tile_off, tile_meta, n_expert, expert_stride, dst_s1);
+    GGML_UNUSED_VARS(wbase, xq, y, ne0, ne1, n_tok, ids_src1, ids_dst, expert_bounds, tile_off, tile_meta, n_expert, expert_stride, dst_s1, swz);
     NO_DEVICE_CODE;
 #endif
 }
@@ -1377,11 +1394,32 @@ static __global__ void __launch_bounds__(32 * NRL, HAS_IDS && (WT == GGML_TYPE_Q
         const int32_t * __restrict__ ids_src1, const int32_t * __restrict__ ids_dst,
         const int32_t * __restrict__ expert_bounds, const int32_t * __restrict__ tile_off,
         const repack_tile_meta * __restrict__ tile_meta,
-        const uint32_t n_expert, const size_t expert_stride, const uint32_t dst_s1) {
+        const uint32_t n_expert, const size_t expert_stride, const uint32_t dst_s1,
+        const uint32_t swz = 0) {
 #if defined(GGML_USE_HIP) && defined(__gfx906__)
     mmq_gemm_repacked_impl<WT, HAS_IDS, 32, TN_, NRL>(
         wbase, xq, y, ne0, ne1, n_tok, ids_src1, ids_dst,
-        expert_bounds, tile_off, tile_meta, n_expert, expert_stride, dst_s1);
+        expert_bounds, tile_off, tile_meta, n_expert, expert_stride, dst_s1, swz);
+#else
+    GGML_UNUSED_VARS(wbase, xq, y, ne0, ne1, n_tok, ids_src1, ids_dst, expert_bounds, tile_off, tile_meta, n_expert, expert_stride, dst_s1, swz);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// Launch wrapper: 16-wide micro-tile (BN=16, 128 threads = 2 waves/block, NROW=8) for narrow MoE expert tails.
+template <bool HAS_IDS, int TN_, int NRL, ggml_type WT = GGML_TYPE_Q4_0>
+static __global__ void __launch_bounds__(16 * NRL, 4) mmq_gemm_repacked_w16(
+        const uint8_t * __restrict__ wbase, const block_q8_1 * __restrict__ xq,
+        float * __restrict__ y, const uint32_t ne0, const uint32_t ne1,
+        const uint32_t n_tok,
+        const int32_t * __restrict__ ids_src1, const int32_t * __restrict__ ids_dst,
+        const int32_t * __restrict__ expert_bounds, const int32_t * __restrict__ tile_off,
+        const repack_tile_meta * __restrict__ tile_meta,
+        const uint32_t n_expert, const size_t expert_stride, const uint32_t dst_s1) {
+#if defined(GGML_USE_HIP) && defined(__gfx906__)
+    mmq_gemm_repacked_impl<WT, HAS_IDS, 16, TN_, NRL>(
+        wbase, xq, y, ne0, ne1, n_tok, ids_src1, ids_dst,
+        expert_bounds, tile_off, tile_meta, n_expert, expert_stride, dst_s1, 0);
 #else
     GGML_UNUSED_VARS(wbase, xq, y, ne0, ne1, n_tok, ids_src1, ids_dst, expert_bounds, tile_off, tile_meta, n_expert, expert_stride, dst_s1);
     NO_DEVICE_CODE;

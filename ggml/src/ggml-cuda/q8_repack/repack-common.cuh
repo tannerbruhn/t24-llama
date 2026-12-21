@@ -155,11 +155,13 @@ static __device__ __forceinline__ int sX_swizzle(int lr) {
         int       tx = lr & 63;
         tx ^= (tx >> 5) << 4;
         return (n << 6) | tx;
-    } else {
+    } else if constexpr (CW == 32) {
         const int n  = lr >> 5;
         int       tx = lr & 31;
         tx ^= (tx >> 4) << 3;
         return (n << 5) | tx;
+    } else {
+        return lr;
     }
 }
 

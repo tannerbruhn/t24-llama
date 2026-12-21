@@ -291,6 +291,15 @@ void ggml_cuda_w4row_purge(int device, const void * base, size_t size) {
     }
 }
 static const uint4 * w4row_il_get(int device, const uint8_t * w, const int ri, const int64_t ne0, const int64_t ne1, cudaStream_t stream) {
+    static const bool il_en = [] { const char * e = getenv("GGML_CUDA_W4ROW_IL"); return e == nullptr || atoi(e) != 0; }();
+    if (!il_en) {
+        return nullptr;
+    }
+    static const size_t reserve_bytes = [] {
+        const char * e = getenv("GGML_CUDA_W4ROW_RESERVE_MB");
+        const long mb = e ? atol(e) : 4096;
+        return (size_t) (mb > 0 ? mb : 0) << 20;
+    }();
     std::lock_guard<std::mutex> lock(s_il_mutex);
     auto & cache = s_il_cache;
     const auto key = std::make_tuple(device, (const void *) w, ri);
@@ -299,14 +308,25 @@ static const uint4 * w4row_il_get(int device, const uint8_t * w, const int ri, c
         return it->second;
     }
     const size_t n = (size_t) ((ne1 + 64 * ri - 1) / (64 * ri)) * (ne0 / 32) * ri * 64;
+    const size_t bytes = n * sizeof(uint4);
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b < bytes + reserve_bytes) {
+        static bool s_res_said = false;
+        if (!s_res_said) {
+            s_res_said = true;
+            GGML_LOG_WARN("w4row: preserving %zu MiB free VRAM (need %zu MiB, free %zu MiB), using zero-copy path\n",
+                reserve_bytes >> 20, bytes >> 20, free_b >> 20);
+        }
+        return nullptr;
+    }
     uint4 * d = nullptr;
-    if (cudaMalloc(&d, n * sizeof(uint4)) != cudaSuccess) {
+    if (cudaMalloc(&d, bytes) != cudaSuccess) {
         (void) cudaGetLastError();
         static bool s_said = false;
         if (!s_said) {
             s_said = true;
-            GGML_LOG_WARN("w4row: no VRAM for the interleaved weight copy (%zu MiB), using the MMQ path\n",
-                n * sizeof(uint4) >> 20);
+            GGML_LOG_WARN("w4row: no VRAM for the interleaved weight copy (%zu MiB), using zero-copy path\n",
+                bytes >> 20);
         }
         return nullptr;
     }
@@ -327,16 +347,18 @@ static bool w4row_launch(ggml_backend_cuda_context & ctx, const uint8_t * w, con
         float * y, const int64_t ne00, const int64_t ne01, const int64_t ne11, const uint32_t dst_s1, const float clip) {
     cudaStream_t stream = ctx.stream();
     const uint4 * wil = w4row_il_get(ctx.device, w, RI, ne00, ne01, stream);
-    if (wil == nullptr) {
-        return false;
-    }
     const int64_t T_pad = (ne11 + TJ - 1) / TJ * TJ;
     ggml_cuda_pool_alloc<uint32_t> A(ctx.pool(), T_pad * ne00 / (BITS == 8 ? 4 : 8));
     ggml_cuda_pool_alloc<float>    as(ctx.pool(), T_pad);
     w4row_quant<BITS, TJ><<<(unsigned) T_pad, 256, 0, stream>>>(x, s11, (int) ne00, (int) ne11, A.get(), as.get(), clip);
     const dim3 grid((unsigned) (T_pad / TJ), (unsigned) ((ne01 + 64 * RI - 1) / (64 * RI)), 1);
-    w4row_gemm_k<BITS, RI, TJ, true><<<grid, 64, 0, stream>>>(w, wil, A.get(), as.get(), y,
-        (uint32_t) ne00, (uint32_t) ne01, (uint32_t) ne11, dst_s1);
+    if (wil != nullptr) {
+        w4row_gemm_k<BITS, RI, TJ, true><<<grid, 64, 0, stream>>>(w, wil, A.get(), as.get(), y,
+            (uint32_t) ne00, (uint32_t) ne01, (uint32_t) ne11, dst_s1);
+    } else {
+        w4row_gemm_k<BITS, RI, TJ, false><<<grid, 64, 0, stream>>>(w, nullptr, A.get(), as.get(), y,
+            (uint32_t) ne00, (uint32_t) ne01, (uint32_t) ne11, dst_s1);
+    }
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
