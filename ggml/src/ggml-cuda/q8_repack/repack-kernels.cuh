@@ -1027,6 +1027,348 @@ static __global__ void __launch_bounds__(64 * NRL, 2) mmq_gemm_repacked(
 #endif
 }
 
+// Expanded-LDS fused up+gate+SwiGLU/GeGLU GEMM (BM=32, same 8 KiB sW LDS and 32 acc VGPRs
+// as unfused BM=64 mmq_gemm_repacked, ZERO inner-loop unpack ops, 0 scratch bytes).
+// Reuses sXq/sXd across both up and gate and eliminates intermediate FP32 HBM2 traffic + GLU launch.
+template <ggml_type WT, bool HAS_IDS, int CW, int TN_, int NRL>
+static __device__ void mmq_gemm_repacked_glu_impl(
+        const uint8_t * __restrict__ wbase, const uint8_t * __restrict__ wbase_gate,
+        const block_q8_1 * __restrict__ xq, float * __restrict__ y,
+        const uint32_t ne0, const uint32_t ne1, const uint32_t n_tok,
+        const int32_t * __restrict__ ids_src1, const int32_t * __restrict__ ids_dst,
+        const int32_t * __restrict__ expert_bounds, const int32_t * __restrict__ tile_off,
+        const repack_tile_meta * __restrict__ tile_meta,
+        const uint32_t n_expert, const size_t expert_stride, const uint32_t dst_s1,
+        const uint32_t swz, const int act) {
+#if defined(GGML_USE_HIP) && defined(__gfx906__)
+    constexpr int      BM_      = 32;
+    constexpr uint32_t BN       = CW * TN_;
+    constexpr int      NTHREADS = CW * NRL;
+    constexpr int      NROW     = BM_ / NRL;
+    constexpr int      W_HALF   = BM_ * MMQ_RP_Q8_BK; // 128
+    constexpr int      X_ELM    = BN * MMQ_RP_Q8_BK;
+    constexpr int      X_EPT    = (X_ELM + NTHREADS - 1) / NTHREADS;
+    static_assert(NTHREADS == 2 * W_HALF, "fused GLU GEMM expects 256 threads (128 up + 128 gate)");
+    static_assert(NROW == 8 || NROW == 4, "fused GLU GEMM expects NROW 8 or 4");
+
+    const int t  = threadIdx.x + threadIdx.y * blockDim.x;
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+
+    uint32_t bx = blockIdx.x;
+    uint32_t by = blockIdx.y;
+    if constexpr (!HAS_IDS) {
+        if (swz > 1 && gridDim.x > 1 && gridDim.y > 1) {
+            const uint32_t lin           = blockIdx.y * gridDim.x + blockIdx.x;
+            const uint32_t tiles_per_grp = swz * gridDim.y;
+            const uint32_t grp_id        = lin / tiles_per_grp;
+            const uint32_t grp_rem       = lin % tiles_per_grp;
+            const uint32_t first_m       = grp_id * swz;
+            const uint32_t grp_m         = min(swz, gridDim.x - first_m);
+            bx = first_m + (grp_rem % grp_m);
+            by = grp_rem / grp_m;
+        }
+    }
+    const uint32_t row0 = bx * BM_;
+    uint32_t tok0 = by * BN;
+    uint32_t a_base = 0, a_end = 0;
+    if constexpr (HAS_IDS) {
+        if (blockIdx.y >= (uint32_t) tile_off[n_expert]) {
+            return;
+        }
+        const repack_tile_meta meta = tile_meta[blockIdx.y];
+        const uint32_t e = meta.expert;
+        a_base = meta.a_base;
+        a_end  = (uint32_t) expert_bounds[e + 1];
+        wbase      += e * expert_stride;
+        wbase_gate += e * expert_stride;
+        tok0 = 0;
+        GGML_UNUSED(swz);
+    } else {
+        GGML_UNUSED_VARS(ids_src1, ids_dst, expert_bounds, tile_off, tile_meta, n_expert, expert_stride);
+    }
+
+    const uint32_t n_sub = ne0 >> 5;
+    const typename rp_traits<WT>::geom wg(ne0, ne1);
+    const block_q8_1_mmq_h * __restrict__ x_group = reinterpret_cast<const block_q8_1_mmq_h *>(xq);
+
+    constexpr bool RAW_REG = rp_traits<WT>::raw_lds;
+    using slot_t = typename rp_traits<WT>::slot_t;
+    static_assert(sizeof(slot_t) == 2, "fused GLU GEMM expects 2-byte scale slots");
+
+    // [0..31] = up, [32..63] = gate -> identical 8 KiB + 512 B LDS footprint to unfused BM=64 GEMM.
+    __shared__ uint4      sW_lo[2 * BM_][MMQ_RP_Q8_BK];
+    __shared__ uint4      sW_hi[2 * BM_][MMQ_RP_Q8_BK];
+    __shared__ uint16_t   sWdh [MMQ_RP_Q8_BK][2 * BM_];
+    __shared__ sXq_row_q8 sXq  [BN];
+    __shared__ float      sXd  [BN][MMQ_RP_Q8_BK + 1];
+    __shared__ uint32_t   sCol [HAS_IDS ? BN : 1];
+
+    float acc_up  [NROW][TN_] = {};
+    float acc_gate[NROW][TN_] = {};
+
+    const int sxc0 = sX_swizzle<CW>(tx);
+
+    uint4    pw_lo;
+    [[maybe_unused]] uint4 pw_hi;
+    uint16_t pw_d;
+    rp_x_sub px[X_EPT];
+
+    if constexpr (HAS_IDS) {
+        for (int i = t; i < (int) BN; i += NTHREADS) {
+            const uint32_t a = a_base + i;
+            sCol[i] = (a < a_end) ? (uint32_t) ids_src1[a] : 0u;
+        }
+        __syncthreads();
+    }
+
+    const bool     full_m    = row0 + BM_ <= ne1;
+    const bool     full_n    = HAS_IDS ? (a_base + BN <= a_end) : (tok0 + BN <= n_tok);
+    const uint32_t n_main    = n_sub & ~(MMQ_RP_Q8_BK - 1u);
+    const bool     full_tile = full_m && full_n && (n_main == n_sub) && (NTHREADS <= X_ELM);
+
+    const bool      is_gate = t >= W_HALF;
+    const int       w_slot  = is_gate ? (t - W_HALF) : t;
+    const int       w_lr    = w_slot / MMQ_RP_Q8_BK;
+    const int       w_lk    = w_slot % MMQ_RP_Q8_BK;
+    const int       w_srow  = is_gate ? (BM_ + w_lr) : w_lr;
+    const uint8_t * w_src   = is_gate ? wbase_gate : wbase;
+
+    auto prefetch_w = [&](const uint32_t sb0, const bool checked) {
+        const uint32_t wrow = row0 + w_lr;
+        const uint32_t sb   = sb0 + w_lk;
+        if (!checked || (wrow < ne1 && sb < n_sub)) {
+            if constexpr (RAW_REG) {
+                rp_traits<WT>::load_w_raw(w_src, wg, wrow, sb, pw_lo, pw_d);
+            } else {
+                rp_traits<WT>::load_w(w_src, wg, wrow, sb, pw_lo, pw_hi, pw_d);
+            }
+        } else {
+            pw_lo = make_uint4(0u, 0u, 0u, 0u);
+            if constexpr (!RAW_REG) {
+                pw_hi = make_uint4(0u, 0u, 0u, 0u);
+            }
+            pw_d = 0u;
+        }
+    };
+
+    auto prefetch_x = [&](const uint32_t sb0, const block_q8_1_mmq_h * x_grp, const bool checked) {
+#pragma unroll
+        for (int i = 0; i < X_EPT; i++) {
+            const int e = t + i * NTHREADS;
+            if constexpr (X_EPT * NTHREADS != X_ELM) {
+                if (e >= X_ELM) {
+                    break;
+                }
+            }
+            const int      lr = e / MMQ_RP_Q8_BK;
+            const int      lk = e % MMQ_RP_Q8_BK;
+            const uint32_t sb = sb0 + lk;
+            uint32_t xcol = tok0 + lr;
+            bool     xval = true;
+            if constexpr (HAS_IDS) {
+                const uint32_t a = a_base + lr;
+                xval = !checked || (a < a_end);
+                xcol = xval ? sCol[lr] : 0u;
+            } else if (checked) {
+                xval = xcol < n_tok;
+            }
+            if (!checked || (xval && sb < n_sub)) {
+                px[i] = rp_x_sub_from_mmq_group(x_grp, xcol, lk);
+            } else {
+                px[i].d = 0.0f;
+            }
+        }
+    };
+
+    auto store_stage = [&]() {
+        if constexpr (RAW_REG) {
+            uint4 lo, hi;
+            rp_traits<WT>::expand_raw(pw_lo, lo, hi);
+            sW_lo[w_srow][w_lk] = lo;
+            sW_hi[w_srow][w_lk] = hi;
+        } else {
+            sW_lo[w_srow][w_lk] = pw_lo;
+            sW_hi[w_srow][w_lk] = pw_hi;
+        }
+        sWdh[w_lk][w_srow] = pw_d;
+#pragma unroll
+        for (int i = 0; i < X_EPT; i++) {
+            const int e = t + i * NTHREADS;
+            if constexpr (X_EPT * NTHREADS != X_ELM) {
+                if (e >= X_ELM) {
+                    break;
+                }
+            }
+            const int lr  = e / MMQ_RP_Q8_BK;
+            const int lk  = e % MMQ_RP_Q8_BK;
+            const int sXr = sX_swizzle<CW>(lr);
+            sXq[sXr].q[lk][0] = px[i].q0;
+            sXq[sXr].q[lk][1] = px[i].q1;
+            sXd[sXr][lk]      = px[i].d;
+        }
+    };
+
+    auto compute_stage = [&]() {
+        for (int kk = 0; kk < MMQ_RP_Q8_BK; kk++) {
+            float dx[TN_];
+            int   xq32[TN_][8];
+#pragma unroll
+            for (int n = 0; n < TN_; n++) {
+                const int   xcol = sxc0 + n * CW;
+                const uint4 q0   = sXq[xcol].q[kk][0];
+                const uint4 q1   = sXq[xcol].q[kk][1];
+                dx[n]      = sXd[xcol][kk];
+                xq32[n][0] = (int) q0.x;
+                xq32[n][1] = (int) q0.y;
+                xq32[n][2] = (int) q0.z;
+                xq32[n][3] = (int) q0.w;
+                xq32[n][4] = (int) q1.x;
+                xq32[n][5] = (int) q1.y;
+                xq32[n][6] = (int) q1.z;
+                xq32[n][7] = (int) q1.w;
+            }
+
+            const int row_base = ty * NROW;
+
+            auto dot_half = [&](const int s_off, auto & acc_dst) {
+                uint4 wlo = sW_lo[s_off + row_base][kk];
+                uint4 whi = sW_hi[s_off + row_base][kk];
+                const uint32_t * dh_u32 = reinterpret_cast<const uint32_t *>(&sWdh[kk][s_off + row_base]);
+#pragma unroll
+                for (int r = 0; r < NROW; r++) {
+                    const uint4 wlo_c = wlo, whi_c = whi;
+                    if (r + 1 < NROW) {
+                        wlo = sW_lo[s_off + row_base + r + 1][kk];
+                        whi = sW_hi[s_off + row_base + r + 1][kk];
+                    }
+                    const uint32_t dpair = dh_u32[r >> 1];
+                    const uint16_t d16   = (r & 1) ? (uint16_t) (dpair >> 16) : (uint16_t) (dpair & 0xFFFFu);
+                    const float    d     = rp_traits<WT>::scale(d16);
+#pragma unroll
+                    for (int n = 0; n < TN_; n++) {
+                        int idot = 0;
+                        idot = ggml_cuda_dp4a((int) wlo_c.x, xq32[n][0], idot);
+                        idot = ggml_cuda_dp4a((int) whi_c.x, xq32[n][4], idot);
+                        idot = ggml_cuda_dp4a((int) wlo_c.y, xq32[n][1], idot);
+                        idot = ggml_cuda_dp4a((int) whi_c.y, xq32[n][5], idot);
+                        idot = ggml_cuda_dp4a((int) wlo_c.z, xq32[n][2], idot);
+                        idot = ggml_cuda_dp4a((int) whi_c.z, xq32[n][6], idot);
+                        idot = ggml_cuda_dp4a((int) wlo_c.w, xq32[n][3], idot);
+                        idot = ggml_cuda_dp4a((int) whi_c.w, xq32[n][7], idot);
+                        acc_dst[r][n] += d * dx[n] * (float) idot;
+                    }
+                }
+            };
+
+            dot_half(0,   acc_up);
+            dot_half(BM_, acc_gate);
+        }
+    };
+
+    if (full_tile) {
+        prefetch_w(0, false);
+        prefetch_x(0, x_group, false);
+        for (uint32_t sb0 = 0; sb0 < n_sub; sb0 += MMQ_RP_Q8_BK) {
+            store_stage();
+            __syncthreads();
+            if (sb0 + MMQ_RP_Q8_BK < n_sub) {
+                x_group += n_tok;
+                prefetch_w(sb0 + MMQ_RP_Q8_BK, false);
+                prefetch_x(sb0 + MMQ_RP_Q8_BK, x_group, false);
+            }
+            compute_stage();
+            __syncthreads();
+        }
+    } else {
+        prefetch_w(0, true);
+        prefetch_x(0, x_group, true);
+        for (uint32_t sb0 = 0; sb0 < n_sub; sb0 += MMQ_RP_Q8_BK) {
+            store_stage();
+            __syncthreads();
+            if (sb0 + MMQ_RP_Q8_BK < n_sub) {
+                x_group += n_tok;
+                prefetch_w(sb0 + MMQ_RP_Q8_BK, true);
+                prefetch_x(sb0 + MMQ_RP_Q8_BK, x_group, true);
+            }
+            compute_stage();
+            __syncthreads();
+        }
+    }
+
+    const uint32_t rbase  = row0 + ty * NROW;
+    const int      nvalid = min((int) ne1 - (int) rbase, NROW);
+    const bool     vec_ok = (dst_s1 & 3) == 0;
+    auto eval_glu = [&](const float u, const float g) -> float {
+        return u * ((act == 1) ? ggml_cuda_op_silu_single(g) : ggml_cuda_op_gelu_single(g));
+    };
+    if (nvalid > 0) {
+#pragma unroll
+        for (int n = 0; n < TN_; n++) {
+            const uint32_t col = tx + n * CW;
+            float * dst;
+            if constexpr (HAS_IDS) {
+                const uint32_t a = a_base + col;
+                if (!(a < a_end && col < BN)) {
+                    continue;
+                }
+                dst = y + (size_t) ids_dst[a] * dst_s1 + rbase;
+            } else {
+                const uint32_t tok = tok0 + col;
+                if (tok >= n_tok) {
+                    continue;
+                }
+                dst = y + (size_t) tok * dst_s1 + rbase;
+            }
+#pragma unroll
+            for (int g = 0; g < NROW; g += 4) {
+                if (vec_ok && g + 4 <= nvalid) {
+                    const float4 v = {
+                        eval_glu(acc_up[g + 0][n], acc_gate[g + 0][n]),
+                        eval_glu(acc_up[g + 1][n], acc_gate[g + 1][n]),
+                        eval_glu(acc_up[g + 2][n], acc_gate[g + 2][n]),
+                        eval_glu(acc_up[g + 3][n], acc_gate[g + 3][n])
+                    };
+                    *reinterpret_cast<float4 *>(dst + g) = v;
+                } else {
+#pragma unroll
+                    for (int r = 0; r < 4; r++) {
+                        if (g + r < nvalid) {
+                            dst[g + r] = eval_glu(acc_up[g + r][n], acc_gate[g + r][n]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(wbase, wbase_gate, xq, y, ne0, ne1, n_tok, ids_src1, ids_dst,
+        expert_bounds, tile_off, tile_meta, n_expert, expert_stride, dst_s1, swz, act);
+    NO_DEVICE_CODE;
+#endif
+}
+
+template <bool HAS_IDS, int CW, int TN_, int NRL, ggml_type WT>
+static __global__ void __launch_bounds__(256, 2) mmq_gemm_repacked_glu(
+        const uint8_t * __restrict__ wbase, const uint8_t * __restrict__ wbase_gate,
+        const block_q8_1 * __restrict__ xq, float * __restrict__ y,
+        const uint32_t ne0, const uint32_t ne1, const uint32_t n_tok,
+        const int32_t * __restrict__ ids_src1, const int32_t * __restrict__ ids_dst,
+        const int32_t * __restrict__ expert_bounds, const int32_t * __restrict__ tile_off,
+        const repack_tile_meta * __restrict__ tile_meta,
+        const uint32_t n_expert, const size_t expert_stride, const uint32_t dst_s1,
+        const uint32_t swz = 0, const int act = 1) {
+#if defined(GGML_USE_HIP) && defined(__gfx906__)
+    mmq_gemm_repacked_glu_impl<WT, HAS_IDS, CW, TN_, NRL>(
+        wbase, wbase_gate, xq, y, ne0, ne1, n_tok, ids_src1, ids_dst,
+        expert_bounds, tile_off, tile_meta, n_expert, expert_stride, dst_s1, swz, act);
+#else
+    GGML_UNUSED_VARS(wbase, wbase_gate, xq, y, ne0, ne1, n_tok, ids_src1, ids_dst,
+        expert_bounds, tile_off, tile_meta, n_expert, expert_stride, dst_s1, swz, act);
+    NO_DEVICE_CODE;
+#endif
+}
+
 // Launch wrapper: 32-wide waves, tuned for small batches.
 // Narrow-batch mat-vec: NCOLS tokens per weight pass. A 2-8 token batch (a
 // speculative verify step, a tiny ubatch) is too narrow for the tiled GEMM,

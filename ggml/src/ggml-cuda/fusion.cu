@@ -2792,6 +2792,138 @@ static int ggml_cuda_try_fuse_rp_glu_id(ggml_backend_cuda_context * cuda_ctx, gg
     return 2;
 }
 
+static bool ggml_cuda_rp_gemm_glu_enabled() {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_RP_GEMM_GLU");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return enabled;
+}
+
+static bool ggml_cuda_rp_gemm_glu_type_ok(const ggml_type t) {
+    return t == GGML_TYPE_Q4_0 || t == GGML_TYPE_IQ4_NL || t == GGML_TYPE_Q8_0;
+}
+
+static bool ggml_cuda_rp_gemm_glu_matches_dense(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
+    if (!ggml_cuda_rp_gemm_glu_enabled()) {
+        return false;
+    }
+    if (up->op != GGML_OP_MUL_MAT || gate->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU) {
+        return false;
+    }
+    const ggml_tensor * w_up   = up->src[0];
+    const ggml_tensor * w_gate = gate->src[0];
+    const ggml_tensor * src1   = up->src[1];
+    if (!ggml_cuda_rp_gemm_glu_type_ok(w_up->type) || w_gate->type != w_up->type ||
+            !ggml_cuda_repack_mul_mat_should_fire(w_up) || !ggml_cuda_repack_mul_mat_should_fire(w_gate) ||
+            up->src[1] != gate->src[1] || !ggml_are_same_shape(w_up, w_gate) ||
+            ggml_get_src_scale(up, 0) != nullptr || ggml_get_src_scale(gate, 0) != nullptr) {
+        return false;
+    }
+    if (src1->type != GGML_TYPE_F32 || src1->nb[0] != sizeof(float) ||
+            src1->ne[1] <= 16 || src1->ne[2] != 1 || src1->ne[3] != 1) {
+        return false;
+    }
+    const ggml_glu_op op = ggml_get_glu_op(glu);
+    if ((op != GGML_GLU_OP_SWIGLU && op != GGML_GLU_OP_GEGLU) ||
+            ggml_get_op_params_i32(glu, 1) != 0 || glu->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(glu) || !ggml_are_same_shape(glu, up)) {
+        return false;
+    }
+    return true;
+}
+
+static bool ggml_cuda_rp_gemm_glu_matches_id(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
+    if (!ggml_cuda_rp_gemm_glu_enabled()) {
+        return false;
+    }
+    if (up->op != GGML_OP_MUL_MAT_ID || gate->op != GGML_OP_MUL_MAT_ID || glu->op != GGML_OP_GLU) {
+        return false;
+    }
+    const ggml_tensor * w_up   = up->src[0];
+    const ggml_tensor * w_gate = gate->src[0];
+    const ggml_tensor * src1   = up->src[1];
+    const ggml_tensor * ids    = up->src[2];
+    if (!ggml_cuda_rp_gemm_glu_type_ok(w_up->type) || w_gate->type != w_up->type ||
+            !ggml_cuda_repack_mul_mat_should_fire(w_up) || !ggml_cuda_repack_mul_mat_should_fire(w_gate) ||
+            up->src[1] != gate->src[1] || up->src[2] != gate->src[2] || !ggml_are_same_shape(w_up, w_gate) ||
+            ggml_get_src_scale(up, 0) != nullptr || ggml_get_src_scale(gate, 0) != nullptr) {
+        return false;
+    }
+    if (src1->type != GGML_TYPE_F32 || src1->nb[0] != sizeof(float) || src1->ne[3] != 1 ||
+            src1->nb[2] != src1->nb[1] * src1->ne[1] ||
+            ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) || ids->ne[1] <= 8) {
+        return false;
+    }
+    const ggml_glu_op op = ggml_get_glu_op(glu);
+    if ((op != GGML_GLU_OP_SWIGLU && op != GGML_GLU_OP_GEGLU) ||
+            ggml_get_op_params_i32(glu, 1) != 0 || glu->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(glu) || glu->ne[3] != 1 || !ggml_are_same_shape(glu, up)) {
+        return false;
+    }
+    return true;
+}
+
+static int ggml_cuda_try_fuse_rp_gemm_glu(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (i + 2 >= cgraph->n_nodes || !cuda_ctx->stream_context().concurrent_events.empty()) {
+        return 0;
+    }
+    const ggml_tensor * a   = cgraph->nodes[i];
+    const ggml_tensor * b   = cgraph->nodes[i + 1];
+    ggml_tensor *       glu = cgraph->nodes[i + 2];
+    if (glu->op != GGML_OP_GLU) {
+        return 0;
+    }
+    const ggml_tensor * gate = glu->src[0];
+    const ggml_tensor * up   = glu->src[1];
+    if (!((gate == a && up == b) || (gate == b && up == a))) {
+        return 0;
+    }
+    if (!ggml_cuda_rp_gemm_glu_matches_dense(up, gate, glu)) {
+        return 0;
+    }
+    if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, { i + 2 })) {
+        return 0;
+    }
+    const int out_nodes[] = { i + 2 };
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out_nodes, 1, up->src[1])) {
+        return 0;
+    }
+    const int act = (ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU) ? 1 : 2;
+    ggml_cuda_mul_mat_repacked_glu(*cuda_ctx, up->src[0], gate->src[0], up->src[1], glu, act);
+    return 2;
+}
+
+static int ggml_cuda_try_fuse_rp_gemm_glu_id(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (i + 2 >= cgraph->n_nodes || !cuda_ctx->stream_context().concurrent_events.empty()) {
+        return 0;
+    }
+    const ggml_tensor * a   = cgraph->nodes[i];
+    const ggml_tensor * b   = cgraph->nodes[i + 1];
+    ggml_tensor *       glu = cgraph->nodes[i + 2];
+    if (glu->op != GGML_OP_GLU) {
+        return 0;
+    }
+    const ggml_tensor * gate = glu->src[0];
+    const ggml_tensor * up   = glu->src[1];
+    if (!((gate == a && up == b) || (gate == b && up == a))) {
+        return 0;
+    }
+    if (!ggml_cuda_rp_gemm_glu_matches_id(up, gate, glu)) {
+        return 0;
+    }
+    if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU }, { i + 2 })) {
+        return 0;
+    }
+    const int out_nodes[] = { i + 2 };
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out_nodes, 1, up->src[1])) {
+        return 0;
+    }
+    const int act = (ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU) ? 1 : 2;
+    ggml_cuda_mul_mat_id_repacked_glu(*cuda_ctx, up->src[0], gate->src[0], up->src[1], up->src[2], glu, act);
+    return 2;
+}
+
 
 // gfx906 repack, MoE: the down MUL_MAT_ID (one token, repacked Q4_0, one activation column per used expert), the
 // router-weighted sum over experts that follows it, and the residual ADD after that when present, as one launch.
@@ -3345,9 +3477,15 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         if (int n = ggml_cuda_try_fuse_rp_glu_id(cuda_ctx, cgraph, i)) {
             return n;
         }
+        if (int n = ggml_cuda_try_fuse_rp_gemm_glu_id(cuda_ctx, cgraph, i)) {
+            return n;
+        }
     }
     if (node->op == GGML_OP_MUL_MAT) {
         if (int n = ggml_cuda_try_fuse_rp_glu(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+        if (int n = ggml_cuda_try_fuse_rp_gemm_glu(cuda_ctx, cgraph, i)) {
             return n;
         }
         if (int n = ggml_cuda_try_fuse_rp_add(cuda_ctx, cgraph, i)) {
@@ -3977,7 +4115,9 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             ggml_tensor * gate = glu->src[0];
             ggml_tensor * up   = glu->src[1];
             const bool ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) || (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
-            if (ok && ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device)) {
+            if (ok && (ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device) ||
+                    ggml_cuda_rp_gemm_glu_matches_dense(up, gate, glu) ||
+                    ggml_cuda_rp_gemm_glu_matches_id(up, gate, glu))) {
                 add_alloc_deps(i, i + 2);
                 i += 2;
                 continue;

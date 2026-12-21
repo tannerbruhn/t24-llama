@@ -12,6 +12,63 @@
 #include "mmid-bounds.cuh"
 #include "mmv-q4-0.cuh"
 
+static void repack_get_moe_ids_routing(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * ids,
+        const int64_t ne02, const int64_t n_tokens, const int64_t n_expert_used,
+        const int64_t src1_ne1, const int si1, const int sis1,
+        ggml_cuda_pool_alloc<int32_t> & own_src1,
+        ggml_cuda_pool_alloc<int32_t> & own_dst,
+        ggml_cuda_pool_alloc<int32_t> & own_bounds,
+        int32_t * & out_src1, int32_t * & out_dst, int32_t * & out_bounds,
+        cudaStream_t stream) {
+    const int64_t n_assign = n_expert_used * n_tokens;
+    auto & c = ctx.moe_ids_cache;
+    if (c.data == ids->data && c.ne02 == ne02 && c.n_tokens == n_tokens &&
+            c.n_expert_used == n_expert_used && c.src1_ne1 == src1_ne1 &&
+            c.si1 == si1 && c.sis1 == sis1 &&
+            c.ids_src1 && c.ids_dst && c.expert_bounds) {
+        out_src1   = c.ids_src1->get();
+        out_dst    = c.ids_dst->get();
+        out_bounds = c.expert_bounds->get();
+        return;
+    }
+
+    auto p_src1   = std::make_unique<ggml_cuda_pool_alloc<int32_t>>(ctx.pool());
+    auto p_dst    = std::make_unique<ggml_cuda_pool_alloc<int32_t>>(ctx.pool());
+    auto p_bounds = std::make_unique<ggml_cuda_pool_alloc<int32_t>>(ctx.pool());
+    if (p_src1->try_alloc(n_assign) && p_dst->try_alloc(n_assign) && p_bounds->try_alloc(ne02 + 1)) {
+        out_src1   = p_src1->get();
+        out_dst    = p_dst->get();
+        out_bounds = p_bounds->get();
+        ggml_cuda_launch_mm_ids_helper(ctx.pool(), (const int32_t *) ids->data,
+            out_src1, out_dst, out_bounds,
+            ne02, n_tokens, n_expert_used, src1_ne1, si1, sis1, false, stream);
+        CUDA_CHECK(cudaGetLastError());
+        c.data          = ids->data;
+        c.ne02          = ne02;
+        c.n_tokens      = n_tokens;
+        c.n_expert_used = n_expert_used;
+        c.src1_ne1      = src1_ne1;
+        c.si1           = si1;
+        c.sis1          = sis1;
+        c.ids_src1      = std::move(p_src1);
+        c.ids_dst       = std::move(p_dst);
+        c.expert_bounds = std::move(p_bounds);
+        return;
+    }
+
+    own_src1.alloc(ctx.pool(), n_assign);
+    own_dst.alloc(ctx.pool(), n_assign);
+    own_bounds.alloc(ctx.pool(), ne02 + 1);
+    out_src1   = own_src1.get();
+    out_dst    = own_dst.get();
+    out_bounds = own_bounds.get();
+    ggml_cuda_launch_mm_ids_helper(ctx.pool(), (const int32_t *) ids->data,
+        out_src1, out_dst, out_bounds,
+        ne02, n_tokens, n_expert_used, src1_ne1, si1, sis1, false, stream);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
         ggml_tensor * dst) {
@@ -51,21 +108,20 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
     const size_t expert_stride = repack_gcn_nbytes(wtype, ne00, ne01);
     const uint32_t dst_s1 = dst->nb[1] / sizeof(float);
 
-    ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), n_assign);
-    ggml_cuda_pool_alloc<int32_t> ids_dst (ctx.pool(), n_assign);
-    ggml_cuda_pool_alloc<int32_t> expert_bounds(ctx.pool(), ne02 + 1);
-    // The GEMM consumes ids_src1/ids_dst/expert_bounds, the mat-vec reads ids->data
-    // directly. Both types now have a repack mat-vec, so the helper is multi-token
-    // only again. (History: routing MXFP4 decode through the GEMM without widening
-    // this condition handed repack_tile_off uninitialized pool memory as expert
-    // bounds - if a type is ever GEMM-routed at one token, widen this with it.)
+    struct rp_i32_view {
+        int32_t * p = nullptr;
+        int32_t * get() const { return p; }
+    };
+    ggml_cuda_pool_alloc<int32_t> ids_src1_own;
+    ggml_cuda_pool_alloc<int32_t> ids_dst_own;
+    ggml_cuda_pool_alloc<int32_t> expert_bounds_own;
+    rp_i32_view ids_src1, ids_dst, expert_bounds;
     if (n_tokens > 1) {
         const int si1  = ids->nb[1] / sizeof(int32_t);
         const int sis1 = src1->nb[2] / src1->nb[1];
-        ggml_cuda_launch_mm_ids_helper(ctx.pool(), (const int32_t *) ids->data,
-            ids_src1.get(), ids_dst.get(), expert_bounds.get(),
-            ne02, n_tokens, n_expert_used, src1->ne[1], si1, sis1, false, stream);
-        CUDA_CHECK(cudaGetLastError());
+        repack_get_moe_ids_routing(ctx, ids, ne02, n_tokens, n_expert_used, src1->ne[1], si1, sis1,
+            ids_src1_own, ids_dst_own, expert_bounds_own,
+            ids_src1.p, ids_dst.p, expert_bounds.p, stream);
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
@@ -258,15 +314,22 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
     }
 
     const uint64_t n_groups   = (uint64_t) ne10_padded / (4 * QK8_1);
+    const ggml_type q_type    = (wtype == GGML_TYPE_Q4_0) ? GGML_TYPE_IQ4_NL : wtype;
 
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(),
-        (size_t) n_cols * n_groups * sizeof(block_q8_1_mmq_h));
+    ggml_cuda_pool_alloc<char> src1_q8_1_own;
+    const block_q8_1 * xq = nullptr;
     {
-        quantize_mmq_q8_1_cuda((const float *) src1->data, GGML_TYPE_F32, nullptr, src1_q8_1.get(),
-            wtype == GGML_TYPE_Q4_0 ? GGML_TYPE_IQ4_NL : wtype, ne10, s11, s11 * n_cols, s11 * n_cols, ne10_padded,
-            n_cols, 1, 1, stream);
+        block_q8_1_mmq_h * cached = repack_try_quantize_src1_mmq_cached(
+            ctx, src1, q_type, ne10, ne10_padded, s11, s11 * n_cols, s11 * n_cols, n_cols, 1, 1, n_groups, stream);
+        if (cached != nullptr) {
+            xq = reinterpret_cast<const block_q8_1 *>(cached);
+        } else {
+            src1_q8_1_own.alloc(ctx.pool(), (size_t) n_cols * n_groups * sizeof(block_q8_1_mmq_h));
+            quantize_mmq_q8_1_cuda((const float *) src1->data, GGML_TYPE_F32, nullptr, src1_q8_1_own.get(),
+                q_type, ne10, s11, s11 * n_cols, s11 * n_cols, ne10_padded, n_cols, 1, 1, stream);
+            xq = reinterpret_cast<const block_q8_1 *>(src1_q8_1_own.get());
+        }
     }
-    const block_q8_1 * xq = (const block_q8_1 *) src1_q8_1.get();
 
     // The tile token width is baked into repack_tile_off<BN>, so each path gets its
     // own prefix-sum + tile-meta buffers.
@@ -845,4 +908,93 @@ void ggml_cuda_mul_mat_id_vec_repacked_fused(ggml_backend_cuda_context & ctx,
         (uint32_t) ne02, (uint32_t) src1->ne[1], expert_stride,
         (uint32_t) x_stride, dst_s1,
         w_gate, x_bias, gate_bias, fusion->glu_op);
+}
+
+// Fused MoE prefill up+gate+SwiGLU/GeGLU GEMM (expanded LDS, zero inner unpack, shared cached D4 activations).
+void ggml_cuda_mul_mat_id_repacked_glu(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * w_up, const ggml_tensor * w_gate, const ggml_tensor * src1,
+        const ggml_tensor * ids, ggml_tensor * dst, int act) {
+    const ggml_type wtype = ggml_cuda_repack_store_type(w_up->type);
+    GGML_ASSERT(wtype == ggml_cuda_repack_store_type(w_gate->type));
+    GGML_ASSERT(wtype == GGML_TYPE_Q4_0 || wtype == GGML_TYPE_IQ4_NL || wtype == GGML_TYPE_Q8_0);
+    GGML_ASSERT(src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32);
+
+    const int64_t ne00 = w_up->ne[0];
+    const int64_t ne01 = w_up->ne[1];
+    const int64_t ne02 = w_up->ne[2];
+    const int64_t ne10 = src1->ne[0];
+    GGML_ASSERT(ne10 == ne00);
+    const int64_t n_expert_used = ids->ne[0];
+    const int64_t n_tokens      = ids->ne[1];
+    const int64_t n_assign      = n_expert_used * n_tokens;
+
+    cudaStream_t stream = ctx.stream();
+    const uint8_t * wu = (w_up->view_src != nullptr && ggml_cuda_repack_tensor_supported(w_up->view_src))
+        ? repack_view_get_cached(w_up, w_up->view_src, stream) : (const uint8_t *) w_up->data;
+    const uint8_t * wg = (w_gate->view_src != nullptr && ggml_cuda_repack_tensor_supported(w_gate->view_src))
+        ? repack_view_get_cached(w_gate, w_gate->view_src, stream) : (const uint8_t *) w_gate->data;
+
+    float * dst_d = (float *) dst->data;
+    const size_t   expert_stride = repack_gcn_nbytes(wtype, ne00, ne01);
+    const uint32_t dst_s1        = dst->nb[1] / sizeof(float);
+
+    ggml_cuda_pool_alloc<int32_t> ids_src1_own, ids_dst_own, expert_bounds_own;
+    int32_t * ids_src1_p = nullptr;
+    int32_t * ids_dst_p  = nullptr;
+    int32_t * bounds_p   = nullptr;
+    const int si1  = ids->nb[1] / sizeof(int32_t);
+    const int sis1 = src1->nb[2] / src1->nb[1];
+    repack_get_moe_ids_routing(ctx, ids, ne02, n_tokens, n_expert_used, src1->ne[1], si1, sis1,
+        ids_src1_own, ids_dst_own, expert_bounds_own, ids_src1_p, ids_dst_p, bounds_p, stream);
+
+    const int64_t   ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+    const uint64_t  n_groups    = (uint64_t) ne10_padded / (4 * QK8_1);
+    const ggml_type q_type      = (wtype == GGML_TYPE_Q4_0) ? GGML_TYPE_IQ4_NL : wtype;
+    const int64_t   n_cols      = src1->ne[1] * src1->ne[2];
+    const int64_t   s11         = src1->nb[1] / sizeof(float);
+
+    ggml_cuda_pool_alloc<char> src1_q8_1_own;
+    const block_q8_1 * xq = nullptr;
+    block_q8_1_mmq_h * cached = repack_try_quantize_src1_mmq_cached(
+        ctx, src1, q_type, ne10, ne10_padded, s11, s11 * n_cols, s11 * n_cols, n_cols, 1, 1, n_groups, stream);
+    if (cached != nullptr) {
+        xq = reinterpret_cast<const block_q8_1 *>(cached);
+    } else {
+        src1_q8_1_own.alloc(ctx.pool(), (size_t) n_cols * n_groups * sizeof(block_q8_1_mmq_h));
+        quantize_mmq_q8_1_cuda((const float *) src1->data, GGML_TYPE_F32, nullptr, src1_q8_1_own.get(),
+            q_type, ne10, s11, s11 * n_cols, s11 * n_cols, ne10_padded, n_cols, 1, 1, stream);
+        xq = reinterpret_cast<const block_q8_1 *>(src1_q8_1_own.get());
+    }
+
+    constexpr int BN_FULL = 128;
+    constexpr int BN_TAIL = 32;
+    const int64_t max_full = n_assign / BN_FULL;
+    const int64_t max_tail = ne02 * (BN_FULL / BN_TAIL);
+    ggml_cuda_pool_alloc<int32_t>          off_f (ctx.pool(), ne02 + 1);
+    ggml_cuda_pool_alloc<repack_tile_meta> meta_f(ctx.pool(), max_full > 0 ? max_full : 1);
+    ggml_cuda_pool_alloc<int32_t>          off_t (ctx.pool(), ne02 + 1);
+    ggml_cuda_pool_alloc<repack_tile_meta> meta_t(ctx.pool(), max_tail);
+
+#define LAUNCH_ID_GLU_T(WT_) \
+    if (max_full > 0) { \
+        repack_tile_off<BN_FULL, -BN_FULL><<<1, 256, 0, stream>>>(bounds_p, off_f.get(), meta_f.get(), ne02); \
+        const dim3 grid_f((ne01 + 31) / 32, max_full, 1); \
+        mmq_gemm_repacked_glu<true, 64, 2, 4, WT_><<<grid_f, dim3(64, 4), 0, stream>>>( \
+            wu, wg, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, (uint32_t) n_cols, \
+            ids_src1_p, ids_dst_p, bounds_p, off_f.get(), meta_f.get(), \
+            (uint32_t) ne02, expert_stride, dst_s1, 0, act); \
+    } \
+    repack_tile_off<BN_TAIL, BN_FULL><<<1, 256, 0, stream>>>(bounds_p, off_t.get(), meta_t.get(), ne02); \
+    { \
+        const dim3 grid_t((ne01 + 31) / 32, max_tail, 1); \
+        mmq_gemm_repacked_glu<true, 32, 1, 8, WT_><<<grid_t, dim3(32, 8), 0, stream>>>( \
+            wu, wg, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, (uint32_t) n_cols, \
+            ids_src1_p, ids_dst_p, bounds_p, off_t.get(), meta_t.get(), \
+            (uint32_t) ne02, expert_stride, dst_s1, 0, act); \
+    }
+
+    if (wtype == GGML_TYPE_Q4_0)        { LAUNCH_ID_GLU_T(GGML_TYPE_Q4_0) }
+    else if (wtype == GGML_TYPE_IQ4_NL) { LAUNCH_ID_GLU_T(GGML_TYPE_IQ4_NL) }
+    else                                { LAUNCH_ID_GLU_T(GGML_TYPE_Q8_0) }
+#undef LAUNCH_ID_GLU_T
 }

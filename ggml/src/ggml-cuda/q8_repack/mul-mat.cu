@@ -188,8 +188,33 @@ void ggml_cuda_mul_mat_repacked(ggml_backend_cuda_context & ctx,
         return;
     }
 
-    // Multi-token: grouped MMQ Q8_1 layout for the tiled GEMM.
-    const uint64_t n_groups   = (uint64_t) ne10_padded / (4 * QK8_1);
+    // Multi-token: grouped MMQ Q8_1 layout for the tiled GEMM (cached per-graph across Q/K/V, gate/up, etc.).
+    const uint64_t n_groups = (uint64_t) ne10_padded / (4 * QK8_1);
+    const ggml_type q_type  = (wtype == GGML_TYPE_Q4_0) ? GGML_TYPE_IQ4_NL : wtype;
+
+    const int64_t  s11    = src1->nb[1] / sizeof(float);
+    const int64_t  s12    = src1->nb[2] / sizeof(float);
+    const int64_t  s13    = src1->nb[3] / sizeof(float);
+    const uint32_t dst_s1 = dst->nb[1] / sizeof(float);
+    const int64_t  r2     = ne12 / src0->ne[2];
+    const size_t   w_s2   = src0->ne[2] > 1 ? repack_gcn_nbytes(wtype, ne00, ne01) : 0;
+
+    if (ctx.repack_workspace_cols_cap == 0 || ne11 <= ctx.repack_workspace_cols_cap) {
+        block_q8_1_mmq_h * cached = repack_try_quantize_src1_mmq_cached(
+            ctx, src1, q_type, ne10, ne10_padded, s11, s12, s13, ne11, ne12, ne13, n_groups, stream);
+        if (cached != nullptr) {
+            for (int64_t i3 = 0; i3 < ne13; i3++) {
+            for (int64_t i2 = 0; i2 < ne12; i2++) {
+                const uint8_t * w_i2 = w + (size_t) (i2 / r2) * w_s2;
+                const block_q8_1_mmq_h * slice_base = cached + (i3 * ne12 + i2) * ne11 * n_groups;
+                const block_q8_1 * xq = reinterpret_cast<const block_q8_1 *>(slice_base);
+                float * dst_d = (float *)((char *) dst->data + i3 * dst->nb[3] + i2 * dst->nb[2]);
+                ggml_cuda_mul_mat_repacked_slice(ctx, src0, w_i2, xq, dst_d, ne00, ne01, ne11, stream);
+            }
+            }
+            return;
+        }
+    }
 
     int64_t chunk_ne11 = ctx.repack_workspace_cols_cap > 0 ?
         std::min(ne11, ctx.repack_workspace_cols_cap) : ne11;
@@ -230,16 +255,10 @@ void ggml_cuda_mul_mat_repacked(ggml_backend_cuda_context & ctx,
         }
     }
 
-    const int64_t s11 = src1->nb[1] / sizeof(float);
-    const int64_t s12 = src1->nb[2] / sizeof(float);
-    const int64_t s13 = src1->nb[3] / sizeof(float);
-    const uint32_t dst_s1 = dst->nb[1] / sizeof(float);
-    const int64_t  r2     = ne12 / src0->ne[2];
-    const size_t   w_s2   = src0->ne[2] > 1 ? repack_gcn_nbytes(wtype, ne00, ne01) : 0;
     for (int64_t col = 0; col < ne11; col += chunk_ne11) {
         const int64_t iter_ne11 = std::min(chunk_ne11, ne11 - col);
         quantize_mmq_q8_1_cuda((const float *) src1->data + col*s11, GGML_TYPE_F32, nullptr, src1_q8_1.get(),
-            wtype == GGML_TYPE_Q4_0 ? GGML_TYPE_IQ4_NL : wtype, ne10, s11, s12, s13, ne10_padded, iter_ne11, ne12, ne13, stream);
+            q_type, ne10, s11, s12, s13, ne10_padded, iter_ne11, ne12, ne13, stream);
 
         for (int64_t i3 = 0; i3 < ne13; i3++) {
         for (int64_t i2 = 0; i2 < ne12; i2++) {
@@ -647,5 +666,83 @@ void ggml_cuda_mul_mat_vec_repacked_fused(ggml_backend_cuda_context & ctx,
             rp_q8_0_mmv_launch<true>(w_i2, xq, dst_d, ne00, ne01, w_gate_i2, x_bias_s, gate_bias_s, glu_op, stream);
         }
     }
+    }
+}
+
+// Fused dense prefill up+gate+SwiGLU/GeGLU GEMM (expanded LDS, zero inner unpack, shared cached D4 activations).
+void ggml_cuda_mul_mat_repacked_glu(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * w_up, const ggml_tensor * w_gate, const ggml_tensor * src1,
+        ggml_tensor * dst, int act) {
+    const ggml_type wtype = ggml_cuda_repack_store_type(w_up->type);
+    GGML_ASSERT(wtype == ggml_cuda_repack_store_type(w_gate->type));
+    GGML_ASSERT(wtype == GGML_TYPE_Q4_0 || wtype == GGML_TYPE_IQ4_NL || wtype == GGML_TYPE_Q8_0);
+    GGML_ASSERT(src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(src1->ne[2] == 1 && src1->ne[3] == 1 && dst->ne[2] == 1 && dst->ne[3] == 1);
+
+    const int64_t ne00 = w_up->ne[0];
+    const int64_t ne01 = w_up->ne[1];
+    const int64_t ne10 = src1->ne[0];
+    const int64_t ne11 = src1->ne[1];
+    GGML_ASSERT(ne10 == ne00);
+
+    cudaStream_t stream = ctx.stream();
+    const uint8_t * wu = (w_up->view_src != nullptr && ggml_cuda_repack_tensor_supported(w_up->view_src))
+        ? repack_view_get_cached(w_up, w_up->view_src, stream) : (const uint8_t *) w_up->data;
+    const uint8_t * wg = (w_gate->view_src != nullptr && ggml_cuda_repack_tensor_supported(w_gate->view_src))
+        ? repack_view_get_cached(w_gate, w_gate->view_src, stream) : (const uint8_t *) w_gate->data;
+
+    const int64_t   ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+    const uint64_t  n_groups    = (uint64_t) ne10_padded / (4 * QK8_1);
+    const ggml_type q_type      = (wtype == GGML_TYPE_Q4_0) ? GGML_TYPE_IQ4_NL : wtype;
+    const int64_t   s11         = src1->nb[1] / sizeof(float);
+    const int64_t   s12         = src1->nb[2] / sizeof(float);
+    const int64_t   s13         = src1->nb[3] / sizeof(float);
+    const uint32_t  dst_s1      = dst->nb[1] / sizeof(float);
+    static const uint32_t gemm_swz = [] { const char * e = getenv("GGML_CUDA_RP_GEMM_SWZ"); return (uint32_t) (e ? atoi(e) : 0); }();
+    const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
+
+    auto launch_chunk = [&](const block_q8_1 * xq, float * dst_d, int64_t cols) {
+        const int64_t g128 = ((ne01 + 31) / 32) * ((cols + 127) / 128);
+        const bool wide = (cols >= 128 && g128 >= 2 * nsm);
+        const dim3 grid((ne01 + 31) / 32, wide ? (cols + 127) / 128 : (cols + 31) / 32, 1);
+#define LAUNCH_GLU_T(WT_) \
+        if (wide) { \
+            mmq_gemm_repacked_glu<false, 64, 2, 4, WT_><<<grid, dim3(64, 4), 0, stream>>>( \
+                wu, wg, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, (uint32_t) cols, \
+                nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, dst_s1, gemm_swz, act); \
+        } else { \
+            mmq_gemm_repacked_glu<false, 32, 1, 8, WT_><<<grid, dim3(32, 8), 0, stream>>>( \
+                wu, wg, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, (uint32_t) cols, \
+                nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, dst_s1, gemm_swz, act); \
+        }
+        if (wtype == GGML_TYPE_Q4_0)        { LAUNCH_GLU_T(GGML_TYPE_Q4_0) }
+        else if (wtype == GGML_TYPE_IQ4_NL) { LAUNCH_GLU_T(GGML_TYPE_IQ4_NL) }
+        else                                { LAUNCH_GLU_T(GGML_TYPE_Q8_0) }
+#undef LAUNCH_GLU_T
+    };
+
+    if (ctx.repack_workspace_cols_cap == 0 || ne11 <= ctx.repack_workspace_cols_cap) {
+        block_q8_1_mmq_h * cached = repack_try_quantize_src1_mmq_cached(
+            ctx, src1, q_type, ne10, ne10_padded, s11, s12, s13, ne11, 1, 1, n_groups, stream);
+        if (cached != nullptr) {
+            launch_chunk(reinterpret_cast<const block_q8_1 *>(cached), (float *) dst->data, ne11);
+            return;
+        }
+    }
+
+    int64_t chunk_ne11 = ctx.repack_workspace_cols_cap > 0 ? std::min(ne11, ctx.repack_workspace_cols_cap) : ne11;
+    ggml_cuda_pool_alloc<block_q8_1_mmq_h> src1_q8_1(ctx.pool());
+    if (src1_q8_1.try_alloc(chunk_ne11 * n_groups) == nullptr) {
+        if (!ctx.q8_1_cache.empty()) { ctx.q8_1_cache.clear(); }
+        while (src1_q8_1.try_alloc(chunk_ne11 * n_groups) == nullptr) {
+            GGML_ASSERT(chunk_ne11 > 1);
+            chunk_ne11 = (chunk_ne11 + 1) / 2;
+        }
+    }
+    for (int64_t col = 0; col < ne11; col += chunk_ne11) {
+        const int64_t iter_ne11 = std::min(chunk_ne11, ne11 - col);
+        quantize_mmq_q8_1_cuda((const float *) src1->data + col * s11, GGML_TYPE_F32, nullptr, src1_q8_1.get(),
+            q_type, ne10, s11, s12, s13, ne10_padded, iter_ne11, 1, 1, stream);
+        launch_chunk(reinterpret_cast<const block_q8_1 *>(src1_q8_1.get()), (float *) dst->data + col * dst_s1, iter_ne11);
     }
 }

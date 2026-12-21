@@ -849,3 +849,43 @@ static inline block_q8_1 * repack_quantize_src1_q8_1(
     }
     return dstq;
 }
+
+#define RP_MMQ_Q8_1_VARIANT_D4  101
+#define RP_MMQ_Q8_1_VARIANT_DS4 102
+
+static inline bool repack_q4_gemm_v2_enabled() {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_RP_Q4_GEMM_V2");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return enabled;
+}
+
+// Quantize src1 into grouped MMQ Q8_1 layout (D4 or DS4), reusing the per-graph activation cache
+// so repeated prefill matmuls off the same activation (Q/K/V, gate/up, GDN projs) quantize once.
+// Returns nullptr if cache allocation fails under VRAM pressure (caller falls back to chunked pool alloc).
+static inline block_q8_1_mmq_h * repack_try_quantize_src1_mmq_cached(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_type q_type,
+        int64_t ne10, int64_t ne10_padded, int64_t s11, int64_t s12, int64_t s13,
+        int64_t nrows, int64_t ne2, int64_t ne3, uint64_t n_groups, cudaStream_t stream) {
+    static const bool cache_enabled = [] {
+        const char * e = getenv("GGML_CUDA_RP_MMQ_CACHE");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    if (!cache_enabled) {
+        return nullptr;
+    }
+    const mmq_q8_1_ds_layout layout = mmq_get_q8_1_ds_layout(q_type);
+    const int variant = (layout == MMQ_Q8_1_DS_LAYOUT_DS4) ? RP_MMQ_Q8_1_VARIANT_DS4 : RP_MMQ_Q8_1_VARIANT_D4;
+    const size_t nbytes = (size_t) ne3 * (size_t) ne2 * (size_t) nrows * (size_t) n_groups * sizeof(block_q8_1_mmq_h);
+    bool hit = false;
+    char * cached = ggml_cuda_q8_1_cache_acquire(ctx, src1, variant, ne10_padded, s11, s12, s13, nbytes, hit);
+    if (cached == nullptr) {
+        return nullptr;
+    }
+    if (!hit) {
+        quantize_mmq_q8_1_cuda((const float *) src1->data, GGML_TYPE_F32, nullptr, cached,
+            q_type, ne10, s11, s12, s13, ne10_padded, nrows, ne2, ne3, stream);
+    }
+    return reinterpret_cast<block_q8_1_mmq_h *>(cached);
+}

@@ -1554,8 +1554,25 @@ struct ggml_backend_cuda_context {
     size_t q8_1_cache_misses = 0;
     size_t q8_1_cache_peak   = 0;
     bool q8_1_cache_pressure_logged = false;
+    struct moe_ids_cache_entry {
+        const void * data          = nullptr;
+        int64_t      ne02          = 0;
+        int64_t      n_tokens      = 0;
+        int64_t      n_expert_used = 0;
+        int64_t      src1_ne1      = 0;
+        int          si1           = 0;
+        int          sis1          = 0;
+        std::unique_ptr<ggml_cuda_pool_alloc<int32_t>> ids_src1;
+        std::unique_ptr<ggml_cuda_pool_alloc<int32_t>> ids_dst;
+        std::unique_ptr<ggml_cuda_pool_alloc<int32_t>> expert_bounds;
+    };
+    moe_ids_cache_entry moe_ids_cache;
     void q8_1_cache_reset() {
         q8_1_cache.clear();
+        moe_ids_cache.data = nullptr;
+        moe_ids_cache.ids_src1.reset();
+        moe_ids_cache.ids_dst.reset();
+        moe_ids_cache.expert_bounds.reset();
     }
     std::unique_ptr<ggml_cuda_internal_async> internal_async;
 
