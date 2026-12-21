@@ -129,3 +129,174 @@ bool ggml_cuda_rp_try_rms_norm_mul_q(ggml_backend_cuda_context & ctx, const ggml
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
+
+template <int D>
+static __global__ void __launch_bounds__(D) rp_rms_norm_gated_silu_q_k(
+        const float * __restrict__ x,
+        const float * __restrict__ w,
+        const float * __restrict__ gate,
+        float * __restrict__ dst,
+        int8_t * __restrict__ q,
+        half2 * __restrict__ ds,
+        const float eps) {
+    __shared__ float s_sum[32];
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int idx = row * D + tid;
+
+    const float xi    = x[idx];
+    const float ss    = block_reduce<block_reduce_method::SUM, D>(xi * xi, s_sum);
+    const float scale = rsqrtf(ss / D + eps);
+    const float g     = gate[idx];
+    const float v     = (scale * xi * w[tid]) * (g / (1.0f + expf(-g)));
+
+    dst[idx] = v;
+
+    if (q != nullptr) {
+        float amax = fabsf(v);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+#ifdef GGML_USE_HIP
+            amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+#else
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, o, 32));
+#endif
+        }
+        const float d  = amax / 127.0f;
+        const int   qv = amax == 0.0f ? 0 : (int) roundf(v / d);
+        int sq = qv;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+#ifdef GGML_USE_HIP
+            sq += __shfl_xor(sq, o, 32);
+#else
+            sq += __shfl_xor_sync(0xffffffff, sq, o, 32);
+#endif
+        }
+        q[idx] = (int8_t) qv;
+        if ((tid & 31) == 0) {
+            half2 o;
+            *reinterpret_cast<__half *>(&o) = __float2half(d);
+            *(reinterpret_cast<int16_t *>(&o) + 1) = (int16_t) sq;
+            ds[idx >> 5] = o;
+        }
+    }
+}
+
+bool ggml_cuda_rp_try_rms_norm_gated_silu_q(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * rms, const ggml_tensor * mul_w, const ggml_tensor * silu, ggml_tensor * mul_g) {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_RP_GDN_NORM_Q"); return !e || atoi(e) != 0; }();
+    if (!on || !ggml_cuda_rp_q4_0_mmv_enabled()) {
+        return false;
+    }
+    const ggml_tensor * x    = rms->src[0];
+    const ggml_tensor * w    = mul_w->src[0] == rms ? mul_w->src[1] : mul_w->src[0];
+    const ggml_tensor * gate = silu->src[0];
+    const int64_t D = x->ne[0];
+    if ((D != 128 && D != 256) || x->ne[2] != 1 || x->ne[3] != 1 ||
+            x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || gate->type != GGML_TYPE_F32 ||
+            mul_g->type != GGML_TYPE_F32 || ggml_nelements(w) != D ||
+            !ggml_are_same_shape(x, gate) || !ggml_are_same_shape(x, mul_g) ||
+            !ggml_is_contiguous_2(x) || !ggml_is_contiguous(w) || !ggml_is_contiguous_2(gate) || !ggml_is_contiguous_2(mul_g)) {
+        return false;
+    }
+    const int64_t nrows = x->ne[1];
+    const int64_t ne    = D * nrows;
+    char * xb = ggml_cuda_rp_xcache_claim(ctx, mul_g, ne);
+    int8_t * q  = xb ? (int8_t *) xb : nullptr;
+    half2  * ds = xb ? (half2 *) (xb + ne) : nullptr;
+
+    float eps;
+    memcpy(&eps, rms->op_params, sizeof(float));
+    cudaStream_t st = ctx.stream();
+    if (D == 128) {
+        rp_rms_norm_gated_silu_q_k<128><<<(unsigned) nrows, 128, 0, st>>>(
+            (const float *) x->data, (const float *) w->data, (const float *) gate->data,
+            (float *) mul_g->data, q, ds, eps);
+    } else {
+        rp_rms_norm_gated_silu_q_k<256><<<(unsigned) nrows, 256, 0, st>>>(
+            (const float *) x->data, (const float *) w->data, (const float *) gate->data,
+            (float *) mul_g->data, q, ds, eps);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+template <int D>
+static __global__ void __launch_bounds__(D) rp_gate_sigmoid_mul_q_k(
+        const float * __restrict__ fa,
+        const float * __restrict__ gate,
+        float * __restrict__ dst,
+        int8_t * __restrict__ q,
+        half2 * __restrict__ ds,
+        const int64_t gate_s1) {
+    const int h   = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int idx = h * D + tid;
+
+    const float g = gate[h * gate_s1 + tid];
+    const float v = fa[idx] * (1.0f / (1.0f + expf(-g)));
+    dst[idx] = v;
+
+    if (q != nullptr) {
+        float amax = fabsf(v);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+#ifdef GGML_USE_HIP
+            amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+#else
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, o, 32));
+#endif
+        }
+        const float d  = amax / 127.0f;
+        const int   qv = amax == 0.0f ? 0 : (int) roundf(v / d);
+        int sq = qv;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+#ifdef GGML_USE_HIP
+            sq += __shfl_xor(sq, o, 32);
+#else
+            sq += __shfl_xor_sync(0xffffffff, sq, o, 32);
+#endif
+        }
+        q[idx] = (int8_t) qv;
+        if ((tid & 31) == 0) {
+            half2 o;
+            *reinterpret_cast<__half *>(&o) = __float2half(d);
+            *(reinterpret_cast<int16_t *>(&o) + 1) = (int16_t) sq;
+            ds[idx >> 5] = o;
+        }
+    }
+}
+
+bool ggml_cuda_rp_try_gate_sigmoid_mul_q(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * gate_view, const ggml_tensor * fa_out, ggml_tensor * mul_out) {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_RP_FA_GATE_Q"); return !e || atoi(e) != 0; }();
+    if (!on || !ggml_cuda_rp_q4_0_mmv_enabled()) {
+        return false;
+    }
+    const int64_t D     = gate_view->ne[0];
+    const int64_t nhead = gate_view->ne[1];
+    const int64_t ne    = D * nhead;
+    if ((D != 128 && D != 256) || gate_view->ne[2] != 1 || gate_view->ne[3] != 1 ||
+            gate_view->type != GGML_TYPE_F32 || fa_out->type != GGML_TYPE_F32 || mul_out->type != GGML_TYPE_F32 ||
+            gate_view->nb[0] != sizeof(float) || (gate_view->nb[1] % sizeof(float)) != 0 ||
+            !ggml_is_contiguous(fa_out) || !ggml_is_contiguous(mul_out) ||
+            ggml_nelements(fa_out) != ne || ggml_nelements(mul_out) != ne) {
+        return false;
+    }
+    char * xb = ggml_cuda_rp_xcache_claim(ctx, mul_out, ne);
+    int8_t * q  = xb ? (int8_t *) xb : nullptr;
+    half2  * ds = xb ? (half2 *) (xb + ne) : nullptr;
+    const int64_t gate_s1 = gate_view->nb[1] / sizeof(float);
+    cudaStream_t st = ctx.stream();
+    if (D == 128) {
+        rp_gate_sigmoid_mul_q_k<128><<<(unsigned) nhead, 128, 0, st>>>(
+            (const float *) fa_out->data, (const float *) gate_view->data, (float *) mul_out->data, q, ds, gate_s1);
+    } else {
+        rp_gate_sigmoid_mul_q_k<256><<<(unsigned) nhead, 256, 0, st>>>(
+            (const float *) fa_out->data, (const float *) gate_view->data, (float *) mul_out->data, q, ds, gate_s1);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}

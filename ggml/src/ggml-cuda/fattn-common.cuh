@@ -1496,7 +1496,8 @@ static __global__ void flash_attn_combine_results(
         float * dst_ptr,
         const int parallel_blocks,
         int8_t * q_ptr,
-        half2  * qds_ptr) {
+        half2  * qds_ptr,
+        const int fwht_n = 0) {
     ggml_cuda_pdl_lc();
     const float  * GGML_CUDA_RESTRICT VKQ_parts = VKQ_parts_ptr;
     const float2 * GGML_CUDA_RESTRICT VKQ_meta  = VKQ_meta_ptr;
@@ -1545,7 +1546,21 @@ static __global__ void flash_attn_combine_results(
         VKQ_denominator += KQ_max_scale * meta[l].y;
     }
 
-    const float v = fattn_normalize(VKQ_numerator, VKQ_denominator);
+    float v = fattn_normalize(VKQ_numerator, VKQ_denominator);
+#if defined(GGML_USE_HIP)
+    if (fwht_n == 64) {
+        // Wave64 register-only FWHT-64 un-rotation for quantized V caches (bit-identical to fwht_cuda<64>, 0 barriers).
+        v *= 0.125f;
+        const int lane = tid & 63;
+#pragma unroll
+        for (int h = 1; h < 64; h *= 2) {
+            const float v2 = ggml_cuda_shfl_xor(v, h, 64);
+            v = (lane & h) == 0 ? (v + v2) : (v2 - v);
+        }
+    }
+#else
+    GGML_UNUSED(fwht_n);
+#endif
     dst[tid] = v;
 
     if (q_ptr != nullptr) {
@@ -1589,10 +1604,17 @@ void launch_fattn(
     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const bool use_sparse,
     const int warp_size = WARP_SIZE, const bool async_kv_preload = false
 ) {
-    // one-shot request from the graph walk (see ggml_cuda_try_fuse): taken here, so it never outlives this launch
-    const ggml_tensor * rp_fa_q_t = ctx.rp_fa_q_t;
-    ctx.rp_fa_q_t = nullptr;
+    // one-shot requests from the graph walk (see ggml_cuda_try_fuse): taken here, so they never outlive this launch
+    const ggml_tensor * rp_fa_q_t      = ctx.rp_fa_q_t;
+    const int           rp_fa_fwht_n   = ctx.rp_fa_fwht_n;
+    ggml_tensor *       rp_fa_fwht_dst = ctx.rp_fa_fwht_dst;
+    ctx.rp_fa_q_t           = nullptr;
+    ctx.rp_fa_fwht_n        = 0;
+    ctx.rp_fa_fwht_dst      = nullptr;
+    ctx.rp_fa_fwht_consumed = false;
     GGML_UNUSED(rp_fa_q_t);
+    GGML_UNUSED(rp_fa_fwht_n);
+    GGML_UNUSED(rp_fa_fwht_dst);
     constexpr int ncols = ncols1 * ncols2;
 
     const ggml_tensor * Q = dst->src[0];
@@ -1987,9 +2009,20 @@ void launch_fattn(
 
         int8_t * rq  = nullptr;
         half2  * rqd = nullptr;
+        float  * combine_dst = (float *) KQV->data;
+        int      combine_fwht_n = 0;
 #if defined(GGML_USE_HIP)
-        if (rp_fa_q_t != nullptr && DV % 32 == 0 && Q->ne[1] == 1 && Q->ne[3] == 1 && rp_fa_q_t->data == KQV->data &&
-                ggml_nelements(rp_fa_q_t) == ggml_nelements(KQV) && ggml_is_contiguous(KQV)) {
+        if (rp_fa_fwht_n == 64 && rp_fa_fwht_dst != nullptr && GGML_CUDA_CC_IS_GCN(cc) &&
+                DV % 64 == 0 && Q->ne[1] == 1 && Q->ne[3] == 1 &&
+                ggml_is_contiguous(KQV) && ggml_is_contiguous(rp_fa_fwht_dst) &&
+                ggml_nelements(rp_fa_fwht_dst) == ggml_nelements(KQV)) {
+            combine_dst = (float *) rp_fa_fwht_dst->data;
+            combine_fwht_n = 64;
+            ctx.rp_fa_fwht_consumed = true;
+        }
+        const ggml_tensor * q_owner = combine_fwht_n != 0 ? rp_fa_fwht_dst : KQV;
+        if (rp_fa_q_t != nullptr && DV % 32 == 0 && Q->ne[1] == 1 && Q->ne[3] == 1 && rp_fa_q_t->data == q_owner->data &&
+                ggml_nelements(rp_fa_q_t) == ggml_nelements(q_owner) && ggml_is_contiguous(q_owner)) {
             char * xb = ggml_cuda_rp_xcache_claim(ctx, rp_fa_q_t, ggml_nelements(rp_fa_q_t));
             if (xb != nullptr) {
                 rq  = (int8_t *) xb;
@@ -2000,7 +2033,7 @@ void launch_fattn(
 
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream);
         ggml_cuda_kernel_launch(flash_attn_combine_results<DV>, launch_params,
-            dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks, rq, rqd);
+            dst_tmp.ptr, dst_tmp_meta.ptr, combine_dst, parallel_blocks, rq, rqd, combine_fwht_n);
     }
     CUDA_CHECK(cudaGetLastError());
 }

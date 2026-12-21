@@ -115,15 +115,33 @@ static __device__ __forceinline__ void rp_mxfp4_expand(
     hi = make_uint4((uint32_t) v0.y, (uint32_t) v1.y, (uint32_t) v2.y, (uint32_t) v3.y);
 }
 
-// IQ4_NL sub-block: the same nibble layout and the same lo/hi split, looked up in kvalues_iq4nl instead of kvalues_mxfp4.
+// IQ4_NL sub-block: inline constexpr LUT literals + v_and_or_b32 selector (avoids 1-byte __device__ kvalues_iq4nl
+// global/const load and cuts unpack VALU ops from 60 -> 44 per 32 weights to stay below MI50's 150 W PMFW cap).
+// Bytes match kvalues_iq4nl[16] = {-127,-104,-83,-65, -49,-35,-22,-10, 1,13,25,38, 53,69,89,113}.
+static __device__ __forceinline__ void rp_iq4nl_expand_u32(
+        const uint32_t q4, uint32_t & lo, uint32_t & hi) {
+    constexpr uint32_t LUT0 = 0xBFAD9881u;
+    constexpr uint32_t LUT1 = 0xF6EADDCFu;
+    constexpr uint32_t LUT2 = 0x26190D01u;
+    constexpr uint32_t LUT3 = 0x71594535u;
+    const uint32_t idx_e = q4 & 0x07070707u;
+    const uint32_t idx_o = (q4 >> 4) & 0x07070707u;
+    const uint32_t ve_l  = ggml_hip_perm(LUT1, LUT0, idx_e);
+    const uint32_t ve_h  = ggml_hip_perm(LUT3, LUT2, idx_e);
+    const uint32_t me    = ((q4 >> 1) & 0x04040404u) | 0x03020100u;
+    lo                   = ggml_hip_perm(ve_h, ve_l, me);
+    const uint32_t vo_l  = ggml_hip_perm(LUT1, LUT0, idx_o);
+    const uint32_t vo_h  = ggml_hip_perm(LUT3, LUT2, idx_o);
+    const uint32_t mo    = ((q4 >> 5) & 0x04040404u) | 0x03020100u;
+    hi                   = ggml_hip_perm(vo_h, vo_l, mo);
+}
+
 static __device__ __forceinline__ void rp_iq4nl_expand(
         const uint4 nib, uint4 & lo, uint4 & hi) {
-    const int2 v0 = get_int_from_table_16((int) nib.x, kvalues_iq4nl);
-    const int2 v1 = get_int_from_table_16((int) nib.y, kvalues_iq4nl);
-    const int2 v2 = get_int_from_table_16((int) nib.z, kvalues_iq4nl);
-    const int2 v3 = get_int_from_table_16((int) nib.w, kvalues_iq4nl);
-    lo = make_uint4((uint32_t) v0.x, (uint32_t) v1.x, (uint32_t) v2.x, (uint32_t) v3.x);
-    hi = make_uint4((uint32_t) v0.y, (uint32_t) v1.y, (uint32_t) v2.y, (uint32_t) v3.y);
+    rp_iq4nl_expand_u32(nib.x, lo.x, hi.x);
+    rp_iq4nl_expand_u32(nib.y, lo.y, hi.y);
+    rp_iq4nl_expand_u32(nib.z, lo.z, hi.z);
+    rp_iq4nl_expand_u32(nib.w, lo.w, hi.w);
 }
 
 // Q4_0 sub-block: IQ4_NL's nibble layout and lo/hi split, linear values n - 8 instead of a table.

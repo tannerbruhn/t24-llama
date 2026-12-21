@@ -1500,6 +1500,10 @@ struct ggml_backend_cuda_context {
     bool repack_workspace_cols_cap_logged = false;
     // q8_repack: the next flash-attention combine also writes the activation planes for this tensor (o_proj's src1)
     const ggml_tensor * rp_fa_q_t = nullptr;
+    // q8_repack: optional in-combine FWHT-64 un-rotation for quantized V caches (skips standalone fwht_cuda launch)
+    int                 rp_fa_fwht_n        = 0;
+    ggml_tensor *       rp_fa_fwht_dst      = nullptr;
+    bool                rp_fa_fwht_consumed = false;
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     void * cublas_workspaces[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     size_t cublas_workspace_sizes[GGML_CUDA_MAX_DEVICES] = {};

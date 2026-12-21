@@ -3,6 +3,135 @@
 
 typedef void (*set_rows_kernel_t)(const char * src, char * dst);
 
+// Warp-cooperative (32 lanes per block) quantized set_rows for Q8_0 and Q4_0:
+// replaces the 1-thread-per-32-element scalar loop with 32x parallelism and coalesced memory access.
+template <typename T>
+static __device__ __forceinline__ T sr_shfl_xor_32(const T val, const int mask) {
+#ifdef GGML_USE_HIP
+    return __shfl_xor(val, mask, 32);
+#else
+    return __shfl_xor_sync(0xffffffff, val, mask, 32);
+#endif
+}
+
+template <typename src_t, typename idx_t, typename block_type, bool IS_Q8_0>
+static __global__ void k_set_rows_quant_32(const src_t * __restrict__ src0,
+                                           const idx_t * __restrict__ src1,
+                                           block_type * __restrict__ dst,
+                                           const int64_t ne_total,
+                                           const int64_t s01,
+                                           const int64_t s02,
+                                           const int64_t s03,
+                                           const int64_t s10,
+                                           const int64_t s11,
+                                           const int64_t s12,
+                                           const int64_t s1,
+                                           const int64_t s2,
+                                           const int64_t s3,
+                                           const uint3   ne00,
+                                           const uint3   ne01,
+                                           const uint3   ne02,
+                                           const uint3   ne11_fd,
+                                           const uint3   ne12_fd) {
+    const int     lane = threadIdx.x & 31;
+    const int64_t i    = (int64_t(blockDim.x) * blockIdx.x + threadIdx.x) >> 5;
+    if (i >= ne_total) {
+        return;
+    }
+
+    const int64_t i_base = i * 32;
+    uint32_t      tmp    = (uint32_t) i_base;
+    uint2         div_mod;
+
+    div_mod           = fast_div_modulo(tmp, ne00);
+    const int64_t i00 = div_mod.y;
+    tmp               = div_mod.x;
+
+    div_mod           = fast_div_modulo(tmp, ne01);
+    const int64_t i01 = div_mod.y;
+    tmp               = div_mod.x;
+
+    div_mod           = fast_div_modulo(tmp, ne02);
+    const int64_t i02 = div_mod.y;
+    const int64_t i03 = div_mod.x;
+
+    const int64_t i12 = fastmodulo((uint32_t) i03, ne12_fd);
+    const int64_t i11 = fastmodulo((uint32_t) i02, ne11_fd);
+    const int64_t i10 = i01;
+
+    ggml_cuda_pdl_sync();
+    const int64_t dst_row = *(src1 + i10*s10 + i11*s11 + i12*s12);
+
+    const src_t * src_block = src0 + i01*s01 + i02*s02 + i03*s03 + i00;
+    block_type *  dst_block = dst + (dst_row*s1 + i02*s2 + i03*s3) / sizeof(block_type) + (i00 >> 5);
+
+    const float v = ggml_cuda_cast<float>(src_block[lane]);
+    if constexpr (IS_Q8_0) {
+        float amax = fabsf(v);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            amax = fmaxf(amax, sr_shfl_xor_32(amax, o));
+        }
+        const float d  = amax / 127.0f;
+        const float id = d ? 1.0f / d : 0.0f;
+        if (lane == 0) {
+            dst_block->d = __float2half(d);
+        }
+        dst_block->qs[lane] = (int8_t) roundf(v * id);
+    } else {
+        float amax = fabsf(v);
+        float vmax = v;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float oa = sr_shfl_xor_32(amax, o);
+            const float ov = sr_shfl_xor_32(vmax, o);
+            if (oa > amax || (oa == amax && ov > vmax)) {
+                amax = oa;
+                vmax = ov;
+            }
+        }
+        const float d  = vmax / -8.0f;
+        const float id = d ? 1.0f / d : 0.0f;
+        const int   q  = min(15, max(0, (int) (v * id + 8.5f)));
+        const int   qh = sr_shfl_xor_32(q, 16);
+        if (lane < 16) {
+            dst_block->qs[lane] = (uint8_t) (q | (qh << 4));
+        }
+        if (lane == 0) {
+            dst_block->d = __float2half(d);
+        }
+    }
+}
+
+template <typename src_t, typename idx_t, typename block_type, bool IS_Q8_0>
+static void set_rows_cuda_quant_32(
+        const src_t * src0_d, const idx_t * src1_d, block_type * dst_d,
+        const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
+        const size_t nb01, const size_t nb02, const size_t nb03,
+        const size_t nb10, const size_t nb11, const size_t nb12,
+        const size_t nb1, const size_t nb2, const size_t nb3,
+        const int64_t ne11, const int64_t ne12,
+        cudaStream_t stream) {
+    GGML_ASSERT(ne00 % 32 == 0);
+    const int64_t ne_total = (ne00 * ne01 * ne02 * ne03) / 32;
+    if (ne_total <= 0 || ne00 <= 0 || ne01 <= 0 || ne02 <= 0 || ne11 <= 0 || ne12 <= 0) {
+        return;
+    }
+    const int blocks_per_cta = CUDA_SET_ROWS_BLOCK_SIZE / 32;
+    const int num_blocks = (int) ((ne_total + blocks_per_cta - 1) / blocks_per_cta);
+    const uint3 ne00_fd = init_fastdiv_values((uint32_t) ne00);
+    const uint3 ne01_fd = init_fastdiv_values((uint32_t) ne01);
+    const uint3 ne02_fd = init_fastdiv_values((uint32_t) ne02);
+    const uint3 ne11_fd = init_fastdiv_values((uint32_t) ne11);
+    const uint3 ne12_fd = init_fastdiv_values((uint32_t) ne12);
+
+    k_set_rows_quant_32<src_t, idx_t, block_type, IS_Q8_0><<<num_blocks, CUDA_SET_ROWS_BLOCK_SIZE, 0, stream>>>(
+        src0_d, src1_d, dst_d, ne_total,
+        nb01 / sizeof(src_t), nb02 / sizeof(src_t), nb03 / sizeof(src_t),
+        nb10 / sizeof(idx_t), nb11 / sizeof(idx_t), nb12 / sizeof(idx_t),
+        nb1, nb2, nb3, ne00_fd, ne01_fd, ne02_fd, ne11_fd, ne12_fd);
+}
+
 // Generic quantized set_rows kernel template
 template <typename src_t, typename idx_t, typename block_type, int qk, void (*quantize_func)(const float *, block_type *)>
 static __global__ void k_set_rows_quant(const src_t * __restrict__ src0,
@@ -278,13 +407,13 @@ static void set_rows_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * s
             stream
         );
     } else if (dst->type == GGML_TYPE_Q4_0) {
-        set_rows_cuda_quant<src_t, idx_t, block_q4_0, QK4_0, quantize_f32_q4_0_block>(
+        set_rows_cuda_quant_32<src_t, idx_t, block_q4_0, false>(
             src0_d, src1_d, (block_q4_0*)dst->data,
             ne00, ne01, ne02, ne03,
-            ne10, ne11, ne12, ne13,
             nb01, nb02, nb03,
             nb10, nb11, nb12,
             nb1, nb2, nb3,
+            ne11, ne12,
             stream
         );
     } else if (dst->type == GGML_TYPE_Q4_1) {
@@ -318,13 +447,13 @@ static void set_rows_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * s
             stream
         );
     } else if (dst->type == GGML_TYPE_Q8_0) {
-        set_rows_cuda_quant<src_t, idx_t, block_q8_0, QK8_0, quantize_f32_q8_0_block>(
+        set_rows_cuda_quant_32<src_t, idx_t, block_q8_0, true>(
             src0_d, src1_d, (block_q8_0*)dst->data,
             ne00, ne01, ne02, ne03,
-            ne10, ne11, ne12, ne13,
             nb01, nb02, nb03,
             nb10, nb11, nb12,
             nb1, nb2, nb3,
+            ne11, ne12,
             stream
         );
     } else if (dst->type == GGML_TYPE_IQ4_NL) {

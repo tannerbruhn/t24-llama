@@ -100,12 +100,29 @@ gated_delta_net_cuda(const float * q,
 
     float         s_shard[rows_per_lane];
     // state is stored transposed: M[col][i] = S[i][col], row col is contiguous
+    // On wave64 with S_v == 128 and lanes_per_col == 16 (rows_per_lane == 8), each lane owns 2 contiguous float4s
+    // at [0..63] and [64..127] (4x fewer load/store transactions, identical memory layout).
+    constexpr bool use_f4 = (S_v == 128 && lanes_per_col == 16 && rows_per_lane == 8);
+    auto row_idx = [lane_in_col](const int r) -> int {
+        if constexpr (use_f4) {
+            return ((r >> 2) * 16 + lane_in_col) * 4 + (r & 3);
+        } else {
+            return r * lanes_per_col + lane_in_col;
+        }
+    };
 
     ggml_cuda_pdl_sync();
+    if constexpr (use_f4) {
+        const float4 * cs4 = reinterpret_cast<const float4 *>(curr_state);
+        const float4   s0  = cs4[lane_in_col];
+        const float4   s1  = cs4[16 + lane_in_col];
+        s_shard[0] = s0.x; s_shard[1] = s0.y; s_shard[2] = s0.z; s_shard[3] = s0.w;
+        s_shard[4] = s1.x; s_shard[5] = s1.y; s_shard[6] = s1.z; s_shard[7] = s1.w;
+    } else {
 #pragma unroll
-    for (int r = 0; r < rows_per_lane; r++) {
-        const int i = r * lanes_per_col + lane_in_col;
-        s_shard[r]  = curr_state[i];
+        for (int r = 0; r < rows_per_lane; r++) {
+            s_shard[r] = curr_state[row_idx(r)];
+        }
     }
 
     if constexpr (replay) {
@@ -121,15 +138,23 @@ gated_delta_net_cuda(const float * q,
             const float   beta_val = pgb[(rep.n_pend + t) * rep.sg2];
 
             float k_reg[rows_per_lane];
+            if constexpr (use_f4) {
+                const float4 * k4 = reinterpret_cast<const float4 *>(k_t);
+                const float4   k0 = k4[lane_in_col];
+                const float4   k1 = k4[16 + lane_in_col];
+                k_reg[0] = k0.x; k_reg[1] = k0.y; k_reg[2] = k0.z; k_reg[3] = k0.w;
+                k_reg[4] = k1.x; k_reg[5] = k1.y; k_reg[6] = k1.z; k_reg[7] = k1.w;
+            } else {
 #pragma unroll
-            for (int r = 0; r < rows_per_lane; r++) {
-                k_reg[r] = k_t[r * lanes_per_col + lane_in_col];
+                for (int r = 0; r < rows_per_lane; r++) {
+                    k_reg[r] = k_t[row_idx(r)];
+                }
             }
 
             float g_reg[rows_per_lane];
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
-                g_reg[r] = expf(KDA ? g_t[r * lanes_per_col + lane_in_col] : g_t[0]);
+                g_reg[r] = expf(KDA ? g_t[row_idx(r)] : g_t[0]);
             }
 
             // same update as below, without the attention output
@@ -148,9 +173,15 @@ gated_delta_net_cuda(const float * q,
         }
 
         if (rep.keep) {
+            if constexpr (use_f4) {
+                float4 * st4 = reinterpret_cast<float4 *>(state + col * S_v);
+                st4[lane_in_col]      = make_float4(s_shard[0], s_shard[1], s_shard[2], s_shard[3]);
+                st4[16 + lane_in_col] = make_float4(s_shard[4], s_shard[5], s_shard[6], s_shard[7]);
+            } else {
 #pragma unroll
-            for (int r = 0; r < rows_per_lane; r++) {
-                state[col * S_v + r * lanes_per_col + lane_in_col] = s_shard[r];
+                for (int r = 0; r < rows_per_lane; r++) {
+                    state[col * S_v + row_idx(r)] = s_shard[r];
+                }
             }
         }
     }
@@ -169,11 +200,24 @@ gated_delta_net_cuda(const float * q,
         // Cache k and q in registers
         float k_reg[rows_per_lane];
         float q_reg[rows_per_lane];
+        if constexpr (use_f4) {
+            const float4 * k4 = reinterpret_cast<const float4 *>(k_t);
+            const float4 * q4 = reinterpret_cast<const float4 *>(q_t);
+            const float4   k0 = k4[lane_in_col];
+            const float4   k1 = k4[16 + lane_in_col];
+            const float4   q0 = q4[lane_in_col];
+            const float4   q1 = q4[16 + lane_in_col];
+            k_reg[0] = k0.x; k_reg[1] = k0.y; k_reg[2] = k0.z; k_reg[3] = k0.w;
+            k_reg[4] = k1.x; k_reg[5] = k1.y; k_reg[6] = k1.z; k_reg[7] = k1.w;
+            q_reg[0] = q0.x; q_reg[1] = q0.y; q_reg[2] = q0.z; q_reg[3] = q0.w;
+            q_reg[4] = q1.x; q_reg[5] = q1.y; q_reg[6] = q1.z; q_reg[7] = q1.w;
+        } else {
 #pragma unroll
-        for (int r = 0; r < rows_per_lane; r++) {
-            const int i = r * lanes_per_col + lane_in_col;
-            k_reg[r] = k_t[i];
-            q_reg[r] = q_t[i];
+            for (int r = 0; r < rows_per_lane; r++) {
+                const int i = row_idx(r);
+                k_reg[r] = k_t[i];
+                q_reg[r] = q_t[i];
+            }
         }
 
         [[maybe_unused]] float g_log = 0.0f;
@@ -205,9 +249,15 @@ gated_delta_net_cuda(const float * q,
                 const bool first = blockIdx.z == 0 && threadIdx.y == 0 && col_in_warp == 0;
                 if (first && h_idx < neqk1_magic.z) {
                     float * dk = rep.st[0] + sequence * rep.st3[0] + t * rep.st2[0] + h_idx * S_v;
+                    if constexpr (use_f4) {
+                        float4 * dk4 = reinterpret_cast<float4 *>(dk);
+                        dk4[lane_in_col]      = make_float4(k_reg[0], k_reg[1], k_reg[2], k_reg[3]);
+                        dk4[16 + lane_in_col] = make_float4(k_reg[4], k_reg[5], k_reg[6], k_reg[7]);
+                    } else {
 #pragma unroll
-                    for (int r = 0; r < rows_per_lane; r++) {
-                        dk[r * lanes_per_col + lane_in_col] = k_reg[r];
+                        for (int r = 0; r < rows_per_lane; r++) {
+                            dk[row_idx(r)] = k_reg[r];
+                        }
                     }
                 }
                 if (lane_in_col == 0) {
@@ -253,7 +303,7 @@ gated_delta_net_cuda(const float * q,
             float g_reg[rows_per_lane];
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
-                g_reg[r] = expf(g_t[r * lanes_per_col + lane_in_col]);
+                g_reg[r] = expf(g_t[row_idx(r)]);
             }
 
             // kv[col] = sum_i g[i] * S[i][col] * k[i]
@@ -292,10 +342,15 @@ gated_delta_net_cuda(const float * q,
             const int target_slot = (int) n_tokens - 1 - t;
             if (target_slot >= 0 && target_slot < K) {
                 float * curr_state = state + target_slot * state_slot_stride;
+                if constexpr (use_f4) {
+                    float4 * st4 = reinterpret_cast<float4 *>(curr_state + col * S_v);
+                    st4[lane_in_col]      = make_float4(s_shard[0], s_shard[1], s_shard[2], s_shard[3]);
+                    st4[16 + lane_in_col] = make_float4(s_shard[4], s_shard[5], s_shard[6], s_shard[7]);
+                } else {
 #pragma unroll
-                for (int r = 0; r < rows_per_lane; r++) {
-                    const int i = r * lanes_per_col + lane_in_col;
-                    curr_state[col * S_v + i] = s_shard[r];
+                    for (int r = 0; r < rows_per_lane; r++) {
+                        curr_state[col * S_v + row_idx(r)] = s_shard[r];
+                    }
                 }
             }
         }
@@ -305,10 +360,15 @@ gated_delta_net_cuda(const float * q,
         if (replay && rep.keep) {
             return;
         }
+        if constexpr (use_f4) {
+            float4 * st4 = reinterpret_cast<float4 *>(state + col * S_v);
+            st4[lane_in_col]      = make_float4(s_shard[0], s_shard[1], s_shard[2], s_shard[3]);
+            st4[16 + lane_in_col] = make_float4(s_shard[4], s_shard[5], s_shard[6], s_shard[7]);
+        } else {
 #pragma unroll
-        for (int r = 0; r < rows_per_lane; r++) {
-            const int i          = r * lanes_per_col + lane_in_col;
-            state[col * S_v + i] = s_shard[r];
+            for (int r = 0; r < rows_per_lane; r++) {
+                state[col * S_v + row_idx(r)] = s_shard[r];
+            }
         }
     }
 }

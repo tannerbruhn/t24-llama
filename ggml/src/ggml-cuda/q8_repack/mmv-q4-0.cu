@@ -722,10 +722,14 @@ static void rp_pick_shape(const int64_t ne00, const bool moe, int & lpr, int & u
     // Q4_K (canonical, a header load per chunk): one chunk-column in flight and 32 lanes per dense row measured best,
     // Qwen3-8B Q4_K_M tg128: 84.4 (64 lanes, U=2), 88.0 (64, U=1), 88.2-88.8 (32, U=1), 86.7 (16, U=1)
     static const int u_q4k = rp_q4_env("GGML_CUDA_RP_Q4K_UNROLL", 1);
+    // IQ4_NL LUT expand: U=2 measured +4.5% over U=1 on Qwen3-8B IQ4_NL (101.2 vs 96.8 t/s).
+    static const int u_iq4   = rp_q4_env("GGML_CUDA_RP_IQ4_UNROLL", 2);
+    static const int lpr_iq4 = rp_q4_env("GGML_CUDA_RP_IQ4_LPR", 0);
     constexpr bool KQ = WT == GGML_TYPE_Q4_K || WT == GGML_TYPE_Q5_K || WT == GGML_TYPE_Q6_K;
     const int auto_lpr = KQ && !moe ? 32 : n_ch >= 128 ? 64 : 32;
-    lpr = forced == 64 || forced == 32 || forced == 16 || forced == 8 ? forced : auto_lpr;
-    u   = WT == GGML_TYPE_Q8_0 ? u_q8 : KQ ? u_q4k : u_q4;
+    const int eff_forced = (WT == GGML_TYPE_IQ4_NL && lpr_iq4 != 0) ? lpr_iq4 : forced;
+    lpr = eff_forced == 64 || eff_forced == 32 || eff_forced == 16 || eff_forced == 8 ? eff_forced : auto_lpr;
+    u   = WT == GGML_TYPE_Q8_0 ? u_q8 : KQ ? u_q4k : WT == GGML_TYPE_IQ4_NL ? u_iq4 : u_q4;
     // a second (or fourth) chunk-column that no lane of the group ever reaches only costs registers
     while (u > 1 && (int64_t) lpr * (u / 2) >= n_ch) {
         u /= 2;
@@ -1426,5 +1430,59 @@ void ggml_cuda_rp_f32_mmv_small(ggml_backend_cuda_context & ctx, const ggml_tens
         ggml_tensor * dst) {
     rp_f32_mmv_small<<<(unsigned) src0->ne[1], 256, 0, ctx.stream()>>>((const float *) src0->data,
         (const float *) src1->data, (float *) dst->data, (int) src0->ne[0]);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+struct rp_f32_small_mats {
+    const float * w[RP_Q4_MAX_MATS];
+    float       * dst[RP_Q4_MAX_MATS];
+    int           row_end[RP_Q4_MAX_MATS];
+    int           n;
+};
+
+static __global__ void __launch_bounds__(256) rp_f32_mmv_small_multi_k(const rp_f32_small_mats mats,
+        const float * __restrict__ x, const int ne00) {
+    const int b = blockIdx.x;
+    int m = 0;
+#pragma unroll
+    for (int k = 0; k < RP_Q4_MAX_MATS - 1; ++k) {
+        m += (k < mats.n - 1 && b >= mats.row_end[k]) ? 1 : 0;
+    }
+    const int row = b - (m > 0 ? mats.row_end[m - 1] : 0);
+    const float4 * w4 = reinterpret_cast<const float4 *>(mats.w[m] + (size_t) row * ne00);
+    const float4 * x4 = reinterpret_cast<const float4 *>(x);
+    const int k4 = ne00 / 4;
+    float acc = 0.0f;
+#pragma unroll 8
+    for (int i = threadIdx.x; i < k4; i += 256) {
+        const float4 a  = w4[i];
+        const float4 b4 = x4[i];
+        acc += a.x * b4.x + a.y * b4.y + a.z * b4.z + a.w * b4.w;
+    }
+    acc = rp_warp_reduce_sum<64>(acc);
+    __shared__ float part[4];
+    if (threadIdx.x % 64 == 0) {
+        part[threadIdx.x / 64] = acc;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        mats.dst[m][row] = (part[0] + part[1]) + (part[2] + part[3]);
+    }
+}
+
+void ggml_cuda_rp_f32_mmv_small_multi(ggml_backend_cuda_context & ctx, const ggml_tensor * const * mms, const int n) {
+    GGML_ASSERT(n >= 1 && n <= RP_Q4_MAX_MATS);
+    rp_f32_small_mats mats = {};
+    int total_rows = 0;
+    const int ne00 = (int) mms[0]->src[0]->ne[0];
+    for (int k = 0; k < n; ++k) {
+        mats.w[k]   = (const float *) mms[k]->src[0]->data;
+        mats.dst[k] = (float *) mms[k]->data;
+        total_rows += (int) mms[k]->src[0]->ne[1];
+        mats.row_end[k] = total_rows;
+    }
+    mats.n = n;
+    rp_f32_mmv_small_multi_k<<<(unsigned) total_rows, 256, 0, ctx.stream()>>>(
+        mats, (const float *) mms[0]->src[1]->data, ne00);
     CUDA_CHECK(cudaGetLastError());
 }
