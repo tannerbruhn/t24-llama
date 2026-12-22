@@ -25,7 +25,33 @@ inline bool ggml_cuda_repack_is_rowscale(const ggml_tensor *) {
     return false;
 }
 
+struct rp_w3p2_info {
+    uint32_t lut_lo     = 0;
+    uint32_t lut_hi     = 0;
+    uint32_t rs_u4      = 0;   // contiguous row stride in uint4 (16 B) units: 3 * (ne0/128) [+1 de-alias]
+    size_t   d_off      = 0;   // byte offset of fp16 scale plane from tensor->data
+    uint8_t  scale_mode = 0;   // 0 = per-row (3.00 bpw), 1 = per-64 (3.25 bpw), 2 = per-32 (3.50 bpw)
+    uint8_t  valid      = 0;
+};
+
+inline bool ggml_cuda_repack_is_w3p2(const ggml_tensor *) {
+    return false;
+}
+
+inline bool ggml_cuda_repack_get_w3p2(const ggml_tensor *, rp_w3p2_info &) {
+    return false;
+}
+
+inline bool ggml_cuda_w4row_gemm_enabled() {
+    return false;
+}
+
 inline bool ggml_cuda_w4row_gemm(ggml_backend_cuda_context &, const ggml_tensor *, const uint8_t *,
+        const ggml_tensor *, ggml_tensor *) {
+    return false;
+}
+
+inline bool ggml_cuda_w3p2_gemm(ggml_backend_cuda_context &, const ggml_tensor *, const uint8_t *,
         const ggml_tensor *, ggml_tensor *) {
     return false;
 }
@@ -106,8 +132,26 @@ bool ggml_cuda_repack_mul_mat_should_fire(const ggml_tensor * src0);
 // results are bit-identical, with ~1/9 fewer weight bytes from memory. GGML_CUDA_RP_ROWSCALE=0 turns it off.
 bool ggml_cuda_repack_is_rowscale(const ggml_tensor * t);
 
-// W4-row integer GEMM (prefill, opt-in by env): true when it ran the product.
+// Planar 3-bit format (W3P2): automatically detected on repacked IQ4_NL / Q4_0 tensors whose nibbles use <= 8
+// distinct values, repacked in-place inside tensor->data into q2 (2b) + q1 (1b) + compact fp16 scale plane.
+// GGML_CUDA_RP_W3P2=0 disables W3P2 detection (falls back to standard IQ4_NL / Q4_0).
+struct rp_w3p2_info {
+    uint32_t lut_lo     = 0;
+    uint32_t lut_hi     = 0;
+    uint32_t rs_u4      = 0;   // contiguous row stride in uint4 (16 B) units: 3 * (ne0/128) [+1 de-alias]
+    size_t   d_off      = 0;   // byte offset of fp16 scale plane from tensor->data
+    uint8_t  scale_mode = 0;   // 0 = per-row (3.00 bpw), 1 = per-64 (3.25 bpw), 2 = per-32 (3.50 bpw)
+    uint8_t  valid      = 0;
+};
+
+bool ggml_cuda_repack_is_w3p2(const ggml_tensor * t);
+bool ggml_cuda_repack_get_w3p2(const ggml_tensor * t, rp_w3p2_info & out);
+
+// W4-row / W3P2 integer GEMM (prefill): true when it ran the product.
+bool ggml_cuda_w4row_gemm_enabled();
 bool ggml_cuda_w4row_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const uint8_t * w,
+    const ggml_tensor * src1, ggml_tensor * dst);
+bool ggml_cuda_w3p2_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const uint8_t * w,
     const ggml_tensor * src1, ggml_tensor * dst);
 // Frees the W4-row GEMM's weight copies that belong to a freed buffer.
 void ggml_cuda_w4row_purge(int device, const void * base, size_t size);

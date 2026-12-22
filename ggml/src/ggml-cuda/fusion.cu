@@ -2733,6 +2733,12 @@ static int ggml_cuda_try_fuse_rp_glu(ggml_backend_cuda_context * cuda_ctx, ggml_
             a->src[0]->type != b->src[0]->type || !ggml_are_same_shape(a->src[0], b->src[0])) {
         return 0;
     }
+    rp_w3p2_info w3_a = {}, w3_b = {};
+    const bool is_w3_a = ggml_cuda_repack_get_w3p2(a->src[0], w3_a);
+    const bool is_w3_b = ggml_cuda_repack_get_w3p2(b->src[0], w3_b);
+    if (is_w3_a != is_w3_b || (is_w3_a && w3_a.scale_mode != w3_b.scale_mode)) {
+        return 0;
+    }
     const ggml_glu_op op = ggml_get_glu_op(glu);
     const int act = op == GGML_GLU_OP_SWIGLU ? 1 : op == GGML_GLU_OP_GEGLU ? 2 : 0;
     if (act == 0 || ggml_get_op_params_i32(glu, 1) != 0 || glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) ||
@@ -2821,6 +2827,8 @@ static bool ggml_cuda_rp_gemm_glu_matches_dense(const ggml_tensor * up, const gg
     const ggml_tensor * src1   = up->src[1];
     if (!ggml_cuda_rp_gemm_glu_type_ok(w_up->type) || w_gate->type != w_up->type ||
             !ggml_cuda_repack_mul_mat_should_fire(w_up) || !ggml_cuda_repack_mul_mat_should_fire(w_gate) ||
+            ggml_cuda_repack_is_w3p2(w_up) || ggml_cuda_repack_is_w3p2(w_gate) ||
+            (ggml_cuda_w4row_gemm_enabled() && (ggml_cuda_repack_is_rowscale(w_up) || ggml_cuda_repack_is_rowscale(w_gate))) ||
             up->src[1] != gate->src[1] || !ggml_are_same_shape(w_up, w_gate) ||
             ggml_get_src_scale(up, 0) != nullptr || ggml_get_src_scale(gate, 0) != nullptr) {
         return false;
@@ -2995,6 +3003,8 @@ static bool ggml_cuda_rp_glu_alloc_matches(const ggml_tensor * up, const ggml_te
     const ggml_tensor * w_gate = gate->src[0];
     if (!ggml_cuda_rp_gemm_glu_type_ok(w_up->type) || w_gate->type != w_up->type ||
             !ggml_cuda_repack_mul_mat_should_fire(w_up) || !ggml_cuda_repack_mul_mat_should_fire(w_gate) ||
+            ggml_cuda_repack_is_w3p2(w_up) || ggml_cuda_repack_is_w3p2(w_gate) ||
+            (ggml_cuda_w4row_gemm_enabled() && (ggml_cuda_repack_is_rowscale(w_up) || ggml_cuda_repack_is_rowscale(w_gate))) ||
             up->src[1] != gate->src[1] || !ggml_are_same_shape(w_up, w_gate) ||
             ggml_get_src_scale(up, 0) != nullptr || ggml_get_src_scale(gate, 0) != nullptr) {
         return false;
@@ -3060,28 +3070,92 @@ static int ggml_cuda_try_fuse_rp_add(ggml_backend_cuda_context * cuda_ctx, ggml_
     return j - i;
 }
 
-// gfx906 repack: a single-row SwiGLU feeding a single-token repacked mat-vec (dense ffn_down). The SwiGLU kernel writes
-// the mat-vec's activation planes too, so the mat-vec skips its quantize launch; the mat-vec (with its residual ADD
-// when that fuses) runs here as well.
+// gfx906 repack: SwiGLU [-> R4 block-FWHT] feeding a repacked mat-vec (dense ffn_down). Writes the mat-vec's
+// activation planes too, so the mat-vec skips its quantize launch; the mat-vec (with its residual ADD when that
+// fuses) runs here as well.
 static int ggml_cuda_try_fuse_rp_swiglu_q(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (!ggml_cuda_rp_swiglu_q_enabled() || i + 1 >= cgraph->n_nodes || !cuda_ctx->stream_context().concurrent_events.empty()) {
         return 0;
     }
-    ggml_tensor *       glu = cgraph->nodes[i];
-    const ggml_tensor * mm  = cgraph->nodes[i + 1];
-    if (glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0 ||
-            mm->op != GGML_OP_MUL_MAT || mm->src[1] != glu || !ggml_cuda_rp_q4_0_mmv_supported(mm) ||
-            ggml_get_src_scale(mm, 0) != nullptr) {
+    ggml_tensor * glu = cgraph->nodes[i];
+    if (glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0) {
         return 0;
     }
-    if (!ggml_cuda_rp_swiglu_q(*cuda_ctx, glu)) {
+    const ggml_tensor * next = cgraph->nodes[i + 1];
+    if (next->op == GGML_OP_MUL_MAT && next->src[1] == glu && ggml_cuda_rp_q4_0_mmv_supported(next) &&
+            ggml_get_src_scale(next, 0) == nullptr) {
+        if (!ggml_cuda_rp_swiglu_q(*cuda_ctx, glu)) {
+            return 0;
+        }
+        if (int n = ggml_cuda_try_fuse_rp_add(cuda_ctx, cgraph, i + 1)) {
+            return 1 + n;
+        }
+        ggml_cuda_rp_q4_0_mmv(*cuda_ctx, next);
+        return 1;
+    }
+
+    // R4 rotated FFN: SwiGLU -> [reshape/view] -> FWHT -> [reshape/view] -> ffn_down (+ optional residual ADD)
+    auto same_buf = [](const ggml_tensor * a, const ggml_tensor * base) -> bool {
+        if (a == base) {
+            return true;
+        }
+        return a != nullptr && ggml_cuda_is_view_or_noop(a) && a->data == base->data &&
+               ggml_is_contiguous(a) && ggml_nelements(a) == ggml_nelements(base) &&
+               (a->src[0] == base || a->view_src == base);
+    };
+    int j = i + 1;
+    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+        ++j;
+    }
+    if (j >= cgraph->n_nodes || !ggml_cuda_op_mul_mat_use_fwht(cgraph->nodes[j]) ||
+            !same_buf(cgraph->nodes[j]->src[1], glu)) {
         return 0;
     }
-    if (int n = ggml_cuda_try_fuse_rp_add(cuda_ctx, cgraph, i + 1)) {
-        return 1 + n;
+    ggml_tensor * fwht = cgraph->nodes[j];
+    int k = j + 1;
+    while (k < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[k])) {
+        ++k;
+    }
+    if (k >= cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * mm = cgraph->nodes[k];
+    if (mm->op != GGML_OP_MUL_MAT || !same_buf(mm->src[1], fwht) ||
+            !ggml_cuda_rp_q4_0_mmv_supported(mm) || ggml_get_src_scale(mm, 0) != nullptr) {
+        return 0;
+    }
+    // Check closure for glu + intervening views -> fwht (glu is elided, fwht is written)
+    int     sub_idxs[16];
+    ggml_op sub_ops[16];
+    int     n_sub = 0;
+    sub_idxs[n_sub] = i; sub_ops[n_sub] = glu->op; ++n_sub;
+    for (int p = i + 1; p < j; ++p) {
+        const ggml_tensor * v = cgraph->nodes[p];
+        const ggml_tensor * r = v->view_src ? v->view_src : v->src[0];
+        if (r == glu) {
+            if (n_sub >= 15) { return 0; }
+            sub_idxs[n_sub] = p; sub_ops[n_sub] = v->op; ++n_sub;
+        }
+    }
+    sub_idxs[n_sub] = j; sub_ops[n_sub] = fwht->op; ++n_sub;
+    if (!ggml_can_fuse_subgraph_ext(cgraph, sub_idxs, n_sub, sub_ops, &j, 1)) {
+        return 0;
+    }
+    // Each block reads its entire N-element slice of gate & up into registers before writing fwht, so exact aliasing is safe.
+    auto ok_alias = [&](const ggml_tensor * src) {
+        return fwht->data == src->data || !ggml_cuda_tensors_overlap(fwht, src);
+    };
+    if (!ok_alias(glu->src[0]) || !ok_alias(glu->src[1])) {
+        return 0;
+    }
+    if (!ggml_cuda_rp_swiglu_fwht_q(*cuda_ctx, glu, fwht, mm->src[1])) {
+        return 0;
+    }
+    if (int n = ggml_cuda_try_fuse_rp_add(cuda_ctx, cgraph, k)) {
+        return (k - i) + n;
     }
     ggml_cuda_rp_q4_0_mmv(*cuda_ctx, mm);
-    return 1;
+    return k - i;
 }
 
 // gfx906 repack: up to RP_Q4_MAX_MATS consecutive single-token Q4_0 mat-vecs reading one src1 (q/k/v, gate/up)
@@ -3092,6 +3166,8 @@ static int ggml_cuda_try_fuse_rp_q4_multi(ggml_backend_cuda_context * cuda_ctx, 
             !cuda_ctx->stream_context().concurrent_events.empty()) {
         return 0;
     }
+    rp_w3p2_info w3_0 = {};
+    const bool   is_w3_0 = ggml_cuda_repack_get_w3p2(n0->src[0], w3_0);
     const ggml_tensor * mms[RP_Q4_MAX_MATS] = { n0 };
     int n = 1;
     int last = i;
@@ -3100,8 +3176,12 @@ static int ggml_cuda_try_fuse_rp_q4_multi(ggml_backend_cuda_context * cuda_ctx, 
         if (ggml_cuda_is_view_or_noop(t)) {
             continue;
         }
+        rp_w3p2_info w3_t = {};
+        const bool   is_w3_t = (t->flags & GGML_TENSOR_FLAG_COMPUTE) && t->src[0] != nullptr &&
+                               ggml_cuda_repack_get_w3p2(t->src[0], w3_t);
         if ((t->flags & GGML_TENSOR_FLAG_COMPUTE) && t->src[1] == n0->src[1] && ggml_get_src_scale(t, 0) == nullptr &&
-                ggml_cuda_rp_q4_0_mmv_supported(t) && t->src[0]->ne[0] == n0->src[0]->ne[0] && t->src[0]->type == n0->src[0]->type) {
+                ggml_cuda_rp_q4_0_mmv_supported(t) && t->src[0]->ne[0] == n0->src[0]->ne[0] && t->src[0]->type == n0->src[0]->type &&
+                is_w3_t == is_w3_0 && (!is_w3_0 || w3_t.scale_mode == w3_0.scale_mode)) {
             mms[n++] = t;
             last = j;
             continue;

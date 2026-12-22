@@ -21,6 +21,7 @@
 // GGML_CUDA_W4ROW_MIN_TOK (default 32): smaller batches keep the old path. GGML_CUDA_W4ROW_TILE: see the dispatch.
 #include "repack.cuh"
 #include "repack-common.cuh"
+#include "../mmq.cuh"
 
 #include <cstdlib>
 #include <cstring>
@@ -343,24 +344,43 @@ static const uint4 * w4row_il_get(int device, const uint8_t * w, const int ri, c
 }
 
 template <int BITS, int RI, int TJ>
-static bool w4row_launch(ggml_backend_cuda_context & ctx, const uint8_t * w, const float * x, const int64_t s11,
+static bool w4row_launch(ggml_backend_cuda_context & ctx, const uint8_t * w, const ggml_tensor * src1,
+        const float * x, const int64_t s11,
         float * y, const int64_t ne00, const int64_t ne01, const int64_t ne11, const uint32_t dst_s1, const float clip) {
     cudaStream_t stream = ctx.stream();
     const uint4 * wil = w4row_il_get(ctx.device, w, RI, ne00, ne01, stream);
     const int64_t T_pad = (ne11 + TJ - 1) / TJ * TJ;
-    ggml_cuda_pool_alloc<uint32_t> A(ctx.pool(), T_pad * ne00 / (BITS == 8 ? 4 : 8));
-    ggml_cuda_pool_alloc<float>    as(ctx.pool(), T_pad);
-    w4row_quant<BITS, TJ><<<(unsigned) T_pad, 256, 0, stream>>>(x, s11, (int) ne00, (int) ne11, A.get(), as.get(), clip);
+    const size_t  bytes_A  = (size_t) T_pad * (size_t) (ne00 / (BITS == 8 ? 4 : 8)) * sizeof(uint32_t);
+    const size_t  bytes_as = (size_t) T_pad * sizeof(float);
+    const size_t  bytes    = bytes_A + bytes_as;
+
+    ggml_cuda_pool_alloc<char> own;
+    bool hit = false;
+    const int variant = (BITS == 8 ? 103 : 104) * 64 + TJ;
+    const int64_t clip_key = (int64_t) (clip * 10000.0f + 0.5f);
+    char * buf = ggml_cuda_q8_1_cache_acquire(ctx, src1, variant, ne00, s11, ne11, clip_key, bytes, hit);
+    if (buf == nullptr) {
+        buf = own.alloc(ctx.pool(), bytes);
+    }
+    uint32_t * A  = reinterpret_cast<uint32_t *>(buf);
+    float    * as = reinterpret_cast<float *>(buf + bytes_A);
+    if (!hit) {
+        w4row_quant<BITS, TJ><<<(unsigned) T_pad, 256, 0, stream>>>(x, s11, (int) ne00, (int) ne11, A, as, clip);
+    }
     const dim3 grid((unsigned) (T_pad / TJ), (unsigned) ((ne01 + 64 * RI - 1) / (64 * RI)), 1);
     if (wil != nullptr) {
-        w4row_gemm_k<BITS, RI, TJ, true><<<grid, 64, 0, stream>>>(w, wil, A.get(), as.get(), y,
+        w4row_gemm_k<BITS, RI, TJ, true><<<grid, 64, 0, stream>>>(w, wil, A, as, y,
             (uint32_t) ne00, (uint32_t) ne01, (uint32_t) ne11, dst_s1);
     } else {
-        w4row_gemm_k<BITS, RI, TJ, false><<<grid, 64, 0, stream>>>(w, nullptr, A.get(), as.get(), y,
+        w4row_gemm_k<BITS, RI, TJ, false><<<grid, 64, 0, stream>>>(w, nullptr, A, as, y,
             (uint32_t) ne00, (uint32_t) ne01, (uint32_t) ne11, dst_s1);
     }
     CUDA_CHECK(cudaGetLastError());
     return true;
+}
+
+bool ggml_cuda_w4row_gemm_enabled() {
+    return w4row_get().gemm != 0;
 }
 
 bool ggml_cuda_w4row_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const uint8_t * w,
@@ -397,8 +417,8 @@ bool ggml_cuda_w4row_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * s
     const float  * x      = (const float *) src1->data;
     float        * y      = (float *) dst->data;
 #define W4R_CASE(RI_, TJ_) case RI_ * 100 + TJ_: \
-        return a4 ? w4row_launch<4, RI_, TJ_>(ctx, w, x, s11, y, ne00, ne01, ne11, dst_s1, c.clip) \
-                  : w4row_launch<8, RI_, TJ_>(ctx, w, x, s11, y, ne00, ne01, ne11, dst_s1, 1.0f);
+        return a4 ? w4row_launch<4, RI_, TJ_>(ctx, w, src1, x, s11, y, ne00, ne01, ne11, dst_s1, c.clip) \
+                  : w4row_launch<8, RI_, TJ_>(ctx, w, src1, x, s11, y, ne00, ne01, ne11, dst_s1, 1.0f);
     switch (tile) {
         W4R_CASE(1, 16)
         W4R_CASE(1, 32)
@@ -409,4 +429,287 @@ bool ggml_cuda_w4row_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * s
         default: W4R_CASE(2, 16)
     }
 #undef W4R_CASE
+}
+
+// ---- W3P2 (Planar 3-bit, 8-entry LUT via v_perm_b32) prefill GEMM -----------
+// Row-local 128-weight chunks (3 x uint4 = 48 B) + cached per-token A8 activations.
+// Supports scale_mode 0 (per-row, whole-row int32 acc), 1 (per-64), and 2 (per-32), all at RI=2, TJ=16.
+template <int RI, int TJ, bool IL, int SM>
+static __global__ void __launch_bounds__(64) w3p2_gemm_k(
+        const uint8_t * __restrict__ w, const uint4 * __restrict__ wil,
+        const rp_w3p2_info info, const uint32_t * __restrict__ A, const float * __restrict__ as,
+        float * __restrict__ y, const uint32_t ne0, const uint32_t ne1, const uint32_t T, const uint32_t dst_s1) {
+#if defined(GGML_USE_HIP) && defined(__gfx906__)
+    const uint32_t lane    = threadIdx.x;
+    const uint32_t tile    = blockIdx.x;
+    const uint32_t rblk    = blockIdx.y;
+    const uint32_t n_ch128 = ne0 >> 7;   // 128 weights = 32 A8 dwords
+    const uint32_t * __restrict__ ab = A + (size_t) tile * n_ch128 * 32 * TJ;
+
+    const uint4    * __restrict__ qp[RI];
+    const uint16_t * __restrict__ dp16 = reinterpret_cast<const uint16_t *>(w + info.d_off);
+    const uint32_t * __restrict__ dp32 = reinterpret_cast<const uint32_t *>(w + info.d_off);
+    const uint2    * __restrict__ dp64 = reinterpret_cast<const uint2 *>(w + info.d_off);
+    // IL layout: 3 contiguous uint4 planes per (c, r): [(((rblk * n_ch128 + c) * RI + r) * 3 + p) * 64 + lane]
+    const uint4    * __restrict__ ilb = wil + (size_t) rblk * n_ch128 * RI * 3 * 64 + lane;
+    uint32_t rows[RI];
+#pragma unroll
+    for (int r = 0; r < RI; ++r) {
+        const uint32_t row  = (rblk * RI + r) * 64 + lane;
+        const uint32_t wrow = row < ne1 ? row : ne1 - 1;
+        rows[r] = wrow;
+        qp[r]   = reinterpret_cast<const uint4 *>(w) + (size_t) wrow * info.rs_u4;
+    }
+    auto ldu = [&](const int r, const uint32_t c, const int p) -> uint4 {
+        return IL ? ilb[(((size_t) c * RI + r) * 3 + p) * 64] : qp[r][c + (size_t) p * n_ch128];
+    };
+
+    int   iacc[SM == 0 ? RI : 1][SM == 0 ? TJ : 1];
+    float facc[SM != 0 ? RI : 1][SM != 0 ? TJ : 1];
+    if constexpr (SM == 0) {
+#pragma unroll
+        for (int r = 0; r < RI; ++r) {
+#pragma unroll
+            for (int j = 0; j < TJ; ++j) { iacc[r][j] = 0; }
+        }
+    } else {
+#pragma unroll
+        for (int r = 0; r < RI; ++r) {
+#pragma unroll
+            for (int j = 0; j < TJ; ++j) { facc[r][j] = 0.0f; }
+        }
+    }
+
+    auto dot_quarter = [&](const uint32_t c, const int qid, const uint32_t qa[RI], const uint32_t qb[RI],
+            const uint32_t qh[RI], const float dw[RI]) {
+        uint4 lo[RI], hi[RI];
+#pragma unroll
+        for (int r = 0; r < RI; ++r) {
+            rp_w3p2_expand32(qa[r], qb[r], qh[r], info.lut_hi, info.lut_lo, lo[r], hi[r]);
+        }
+        if constexpr (SM == 0) {
+#pragma unroll
+            for (int qd = 0; qd < 8; ++qd) {
+                const uint32_t * __restrict__ aq = ab + ((size_t) c * 32 + qid * 8 + qd) * TJ;
+                uint32_t av[TJ];
+#pragma unroll
+                for (int j = 0; j < TJ; ++j) { av[j] = aq[j]; }
+#pragma unroll
+                for (int r = 0; r < RI; ++r) {
+                    const uint32_t wd = qd < 4 ? w4r_comp(lo[r], qd) : w4r_comp(hi[r], qd - 4);
+#pragma unroll
+                    for (int j = 0; j < TJ; ++j) {
+                        iacc[r][j] = __builtin_amdgcn_sdot4((int) wd, (int) av[j], iacc[r][j], false);
+                    }
+                }
+            }
+        } else {
+            int sq[RI][TJ];
+#pragma unroll
+            for (int r = 0; r < RI; ++r) {
+#pragma unroll
+                for (int j = 0; j < TJ; ++j) { sq[r][j] = 0; }
+            }
+#pragma unroll
+            for (int qd = 0; qd < 8; ++qd) {
+                const uint32_t * __restrict__ aq = ab + ((size_t) c * 32 + qid * 8 + qd) * TJ;
+                uint32_t av[TJ];
+#pragma unroll
+                for (int j = 0; j < TJ; ++j) { av[j] = aq[j]; }
+#pragma unroll
+                for (int r = 0; r < RI; ++r) {
+                    const uint32_t wd = qd < 4 ? w4r_comp(lo[r], qd) : w4r_comp(hi[r], qd - 4);
+#pragma unroll
+                    for (int j = 0; j < TJ; ++j) {
+                        sq[r][j] = __builtin_amdgcn_sdot4((int) wd, (int) av[j], sq[r][j], false);
+                    }
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < RI; ++r) {
+#pragma unroll
+                for (int j = 0; j < TJ; ++j) { facc[r][j] += dw[r] * (float) sq[r][j]; }
+            }
+        }
+    };
+
+    for (uint32_t c = 0; c < n_ch128; ++c) {
+        uint4 u0[RI], u1[RI], u2[RI];
+        uint32_t dh2[RI];
+        uint2    dh4[RI];
+#pragma unroll
+        for (int r = 0; r < RI; ++r) {
+            u0[r] = ldu(r, c, 0);
+            u1[r] = ldu(r, c, 1);
+            u2[r] = ldu(r, c, 2);
+            if constexpr (SM == 1) { dh2[r] = dp32[(size_t) rows[r] * n_ch128 + c]; }
+            else if constexpr (SM == 2) { dh4[r] = dp64[(size_t) rows[r] * n_ch128 + c]; }
+        }
+        uint32_t qa[RI], qb[RI], qh[RI];
+        float    dw[RI];
+#pragma unroll
+        for (int r = 0; r < RI; ++r) {
+            qa[r] = u0[r].x; qb[r] = u0[r].y; qh[r] = u2[r].x;
+            dw[r] = SM == 1 ? __low2float(*reinterpret_cast<const half2 *>(&dh2[r]))
+                  : SM == 2 ? __low2float(*reinterpret_cast<const half2 *>(&dh4[r].x)) : 1.0f;
+        }
+        dot_quarter(c, 0, qa, qb, qh, dw);
+#pragma unroll
+        for (int r = 0; r < RI; ++r) {
+            qa[r] = u0[r].z; qb[r] = u0[r].w; qh[r] = u2[r].y;
+            dw[r] = SM == 1 ? __low2float(*reinterpret_cast<const half2 *>(&dh2[r]))
+                  : SM == 2 ? __high2float(*reinterpret_cast<const half2 *>(&dh4[r].x)) : 1.0f;
+        }
+        dot_quarter(c, 1, qa, qb, qh, dw);
+#pragma unroll
+        for (int r = 0; r < RI; ++r) {
+            qa[r] = u1[r].x; qb[r] = u1[r].y; qh[r] = u2[r].z;
+            dw[r] = SM == 1 ? __high2float(*reinterpret_cast<const half2 *>(&dh2[r]))
+                  : SM == 2 ? __low2float(*reinterpret_cast<const half2 *>(&dh4[r].y)) : 1.0f;
+        }
+        dot_quarter(c, 2, qa, qb, qh, dw);
+#pragma unroll
+        for (int r = 0; r < RI; ++r) {
+            qa[r] = u1[r].z; qb[r] = u1[r].w; qh[r] = u2[r].w;
+            dw[r] = SM == 1 ? __high2float(*reinterpret_cast<const half2 *>(&dh2[r]))
+                  : SM == 2 ? __high2float(*reinterpret_cast<const half2 *>(&dh4[r].y)) : 1.0f;
+        }
+        dot_quarter(c, 3, qa, qb, qh, dw);
+    }
+
+#pragma unroll
+    for (int r = 0; r < RI; ++r) {
+        const uint32_t row = (rblk * RI + r) * 64 + lane;
+        if (row < ne1) {
+            const float d = SM == 0 ? __half2float(*reinterpret_cast<const __half *>(&dp16[row])) : 1.0f;
+#pragma unroll
+            for (int j = 0; j < TJ; ++j) {
+                const uint32_t t = tile * TJ + j;
+                if (t < T) {
+                    const float val = SM == 0 ? ((float) iacc[r][j] * (d * as[t])) : (facc[r][j] * as[t]);
+                    y[(size_t) t * dst_s1 + row] = val;
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(w, wil, info, A, as, y, ne0, ne1, T, dst_s1);
+    NO_DEVICE_CODE;
+#endif
+}
+
+template <int RI>
+static __global__ void w3p2_interleave(const uint8_t * __restrict__ w, uint4 * __restrict__ dst,
+        const rp_w3p2_info info, const uint32_t ne0, const uint32_t ne1, const size_t n_u4) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_u4) { return; }
+    const uint32_t n_ch128 = ne0 >> 7;
+    const uint32_t lane    = i % 64;
+    const size_t   q0      = i / 64;
+    const uint32_t p       = q0 % 3;
+    const size_t   q1      = q0 / 3;
+    const uint32_t r       = q1 % RI;
+    const size_t   q2      = q1 / RI;
+    const uint32_t c       = q2 % n_ch128;
+    const uint32_t rblk    = q2 / n_ch128;
+    const uint32_t row     = (rblk * RI + r) * 64 + lane;
+    dst[i] = row < ne1 ? reinterpret_cast<const uint4 *>(w)[(size_t) row * info.rs_u4 + (size_t) p * n_ch128 + c]
+                       : make_uint4(0, 0, 0, 0);
+}
+
+static const uint4 * w3p2_il_get(int device, const uint8_t * w, const rp_w3p2_info & info, const int ri,
+        const int64_t ne0, const int64_t ne1, cudaStream_t stream) {
+    static const bool il_en = [] { const char * e = getenv("GGML_CUDA_W4ROW_IL"); return e == nullptr || atoi(e) != 0; }();
+    if (!il_en) { return nullptr; }
+    static const size_t reserve_bytes = [] {
+        const char * e = getenv("GGML_CUDA_W4ROW_RESERVE_MB");
+        const long mb = e ? atol(e) : 4096;
+        return (size_t) (mb > 0 ? mb : 0) << 20;
+    }();
+    const size_t n_u4  = (size_t) ((ne1 + 64 * ri - 1) / (64 * ri)) * (ne0 / 128) * ri * 3 * 64;
+    const size_t bytes = n_u4 * sizeof(uint4);
+
+    std::lock_guard<std::mutex> lock(s_il_mutex);
+    const auto key = std::make_tuple(device, (const void *) w, ri + 100);
+    auto it = s_il_cache.find(key);
+    if (it != s_il_cache.end()) {
+        return it->second;
+    }
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b < bytes + reserve_bytes) {
+        return nullptr;
+    }
+    uint4 * d = nullptr;
+    if (cudaMalloc(&d, bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    const unsigned nb = (unsigned) ((n_u4 + 255) / 256);
+    if (ri == 1) {
+        w3p2_interleave<1><<<nb, 256, 0, stream>>>(w, d, info, (uint32_t) ne0, (uint32_t) ne1, n_u4);
+    } else {
+        w3p2_interleave<2><<<nb, 256, 0, stream>>>(w, d, info, (uint32_t) ne0, (uint32_t) ne1, n_u4);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    s_il_cache[key] = d;
+    return d;
+}
+
+template <int RI, int TJ, int SM>
+static bool w3p2_launch(ggml_backend_cuda_context & ctx, const uint8_t * w, const rp_w3p2_info & info,
+        const ggml_tensor * src1, const float * x, const int64_t s11,
+        float * y, const int64_t ne00, const int64_t ne01, const int64_t ne11, const uint32_t dst_s1) {
+    cudaStream_t stream = ctx.stream();
+    const uint4 * wil = w3p2_il_get(ctx.device, w, info, RI, ne00, ne01, stream);
+
+    const int64_t T_pad    = (ne11 + TJ - 1) / TJ * TJ;
+    const size_t  bytes_A  = (size_t) T_pad * (size_t) (ne00 / 4) * sizeof(uint32_t);
+    const size_t  bytes_as = (size_t) T_pad * sizeof(float);
+    const size_t  bytes    = bytes_A + bytes_as;
+
+    ggml_cuda_pool_alloc<char> own;
+    bool hit = false;
+    const int variant = 103 * 64 + TJ;
+    const int64_t clip_key = 10000;
+    char * buf = ggml_cuda_q8_1_cache_acquire(ctx, src1, variant, ne00, s11, ne11, clip_key, bytes, hit);
+    if (buf == nullptr) {
+        buf = own.alloc(ctx.pool(), bytes);
+    }
+    uint32_t * A  = reinterpret_cast<uint32_t *>(buf);
+    float    * as = reinterpret_cast<float *>(buf + bytes_A);
+    if (!hit) {
+        w4row_quant<8, TJ><<<(unsigned) T_pad, 256, 0, stream>>>(x, s11, (int) ne00, (int) ne11, A, as, 1.0f);
+    }
+    const dim3 grid((unsigned) (T_pad / TJ), (unsigned) ((ne01 + 64 * RI - 1) / (64 * RI)), 1);
+    if (wil != nullptr) {
+        w3p2_gemm_k<RI, TJ, true, SM><<<grid, 64, 0, stream>>>(w, wil, info, A, as, y,
+            (uint32_t) ne00, (uint32_t) ne01, (uint32_t) ne11, dst_s1);
+    } else {
+        w3p2_gemm_k<RI, TJ, false, SM><<<grid, 64, 0, stream>>>(w, nullptr, info, A, as, y,
+            (uint32_t) ne00, (uint32_t) ne01, (uint32_t) ne11, dst_s1);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+bool ggml_cuda_w3p2_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const uint8_t * w,
+        const ggml_tensor * src1, ggml_tensor * dst) {
+    rp_w3p2_info info = {};
+    if (!ggml_cuda_repack_get_w3p2(src0, info) || src0->ne[2] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) {
+        return false;
+    }
+    const int64_t  ne00   = src0->ne[0];
+    const int64_t  ne01   = src0->ne[1];
+    const int64_t  ne11   = src1->ne[1];
+    const int64_t  s11    = src1->nb[1] / sizeof(float);
+    const uint32_t dst_s1 = dst->nb[1] / sizeof(float);
+    const float  * x      = (const float *) src1->data;
+    float        * y      = (float *) dst->data;
+    if (info.scale_mode == 0) {
+        return w3p2_launch<2, 16, 0>(ctx, w, info, src1, x, s11, y, ne00, ne01, ne11, dst_s1);
+    } else if (info.scale_mode == 1) {
+        return w3p2_launch<1, 16, 1>(ctx, w, info, src1, x, s11, y, ne00, ne01, ne11, dst_s1);
+    } else {
+        return w3p2_launch<1, 16, 2>(ctx, w, info, src1, x, s11, y, ne00, ne01, ne11, dst_s1);
+    }
 }

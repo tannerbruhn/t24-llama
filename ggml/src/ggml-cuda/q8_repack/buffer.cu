@@ -154,6 +154,378 @@ static void rowscale_purge(int device, const void * base, size_t size) {
     }
 }
 
+// ---- W3P2 (Rotated Planar 3-Bit) detection & packing ------------------------
+// Automatically detects IQ4_NL / Q4_0 tensors whose nibbles use <= 8 distinct values
+// and packs them in-place into q2 (2b) + q1 (1b) + compact fp16 scale planes.
+struct w3p2_scan {
+    size_t   pos       = 0;
+    uint16_t used_mask = 0;
+    uint16_t d_row     = 0;
+    uint16_t d_g64     = 0;
+    uint8_t  lo        = 0;
+    bool     row_same  = true;
+    bool     g64_same  = true;
+    bool     ok        = true;
+};
+
+static std::mutex                                      s_w3p2_mutex;
+static std::map<const ggml_tensor *, w3p2_scan>        s_w3p2_scan;
+static std::map<std::pair<int, const void *>, rp_w3p2_info> s_w3p2;
+
+static bool w3p2_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_RP_W3P2");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
+static inline int w3p2_popcount16(uint16_t x) {
+    int c = 0;
+    while (x) { x &= (uint16_t) (x - 1); ++c; }
+    return c;
+}
+
+static inline size_t w3p2_align128(size_t v) {
+    return (v + 127u) & ~(size_t) 127u;
+}
+
+static size_t w3p2_fill_geom(int64_t ne0, int64_t ne1, uint8_t scale_mode, rp_w3p2_info & info) {
+    // Row-local contiguous 3 x uint4 per 128 weights: [q2_lo(n_ch128) | q2_hi(n_ch128) | q1_both(n_ch128)]
+    const int64_t n_ch128 = ne0 / 128;
+    size_t rs = (size_t) n_ch128 * 48;
+    if (rs % 128 == 0) { rs += 16; }
+    info.rs_u4      = (uint32_t) (rs >> 4);
+    info.d_off      = w3p2_align128((size_t) ne1 * rs);
+    info.scale_mode = scale_mode;
+    const size_t n_scales = scale_mode == 0 ? (size_t) ne1
+                          : scale_mode == 1 ? (size_t) ne1 * (size_t) (2 * n_ch128)
+                          :                   (size_t) ne1 * (size_t) (4 * n_ch128);
+    return info.d_off + n_scales * sizeof(uint16_t);
+}
+
+static void w3p2_build_codebook(ggml_type type, uint16_t used_mask, uint8_t nib_to_idx[16],
+        uint32_t & lut_lo, uint32_t & lut_hi) {
+    static constexpr int8_t iq4nl_kvals[16] = {
+        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+    };
+    int8_t lut[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    int cnt = 0;
+    for (int nib = 0; nib < 16; ++nib) {
+        nib_to_idx[nib] = 0;
+        if ((used_mask & (1u << nib)) != 0 && cnt < 8) {
+            nib_to_idx[nib] = (uint8_t) cnt;
+            lut[cnt] = (type == GGML_TYPE_IQ4_NL) ? iq4nl_kvals[nib] : (int8_t) (nib - 8);
+            ++cnt;
+        }
+    }
+    lut_lo = ((uint32_t) (uint8_t) lut[0] <<  0) | ((uint32_t) (uint8_t) lut[1] <<  8) |
+             ((uint32_t) (uint8_t) lut[2] << 16) | ((uint32_t) (uint8_t) lut[3] << 24);
+    lut_hi = ((uint32_t) (uint8_t) lut[4] <<  0) | ((uint32_t) (uint8_t) lut[5] <<  8) |
+             ((uint32_t) (uint8_t) lut[6] << 16) | ((uint32_t) (uint8_t) lut[7] << 24);
+}
+
+static bool w3p2_tensor_eligible(const ggml_tensor * t) {
+    return w3p2_enabled() &&
+           (t->type == GGML_TYPE_IQ4_NL || t->type == GGML_TYPE_Q4_0) &&
+           t->view_src == nullptr && t->ne[2] == 1 && t->ne[3] == 1 &&
+           t->ne[0] >= 128 && (t->ne[0] % 128) == 0 && t->ne[1] > 0;
+}
+
+static __host__ __device__ inline void w3p2_pack_chunk64(
+        const uint8_t * b0, const uint8_t * b1, uint64_t nib_map_packed,
+        uint4 & out_q2, uint2 & out_q1) {
+    uint8_t idx[64];
+    const uint8_t * qs0 = b0 + 2;
+    const uint8_t * qs1 = b1 + 2;
+#pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        const uint8_t c0 = qs0[k];
+        const uint8_t c1 = qs1[k];
+        idx[     k] = (uint8_t) ((nib_map_packed >> (4 * (c0 & 0xFu))) & 0x7u);
+        idx[16 + k] = (uint8_t) ((nib_map_packed >> (4 * (c0 >> 4)))   & 0x7u);
+        idx[32 + k] = (uint8_t) ((nib_map_packed >> (4 * (c1 & 0xFu))) & 0x7u);
+        idx[48 + k] = (uint8_t) ((nib_map_packed >> (4 * (c1 >> 4)))   & 0x7u);
+    }
+    uint32_t q2w[4];
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        uint32_t dw = 0;
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const uint32_t bv =
+                ((uint32_t) (idx[16 * g +  0 + b] & 3u) << 0) |
+                ((uint32_t) (idx[16 * g +  4 + b] & 3u) << 2) |
+                ((uint32_t) (idx[16 * g +  8 + b] & 3u) << 4) |
+                ((uint32_t) (idx[16 * g + 12 + b] & 3u) << 6);
+            dw |= bv << (8 * b);
+        }
+        q2w[g] = dw;
+    }
+    out_q2 = make_uint4(q2w[0], q2w[1], q2w[2], q2w[3]);
+
+    uint32_t q1w[2];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        uint32_t hw = 0;
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            uint32_t bv = 0;
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                bv |= ((uint32_t) ((idx[32 * h + 4 * t + b] >> 2) & 1u)) << t;
+            }
+            hw |= bv << (8 * b);
+        }
+        q1w[h] = hw;
+    }
+    out_q1 = make_uint2(q1w[0], q1w[1]);
+}
+
+static uint64_t w3p2_pack_nib_map(const uint8_t nib_to_idx[16]) {
+    uint64_t m = 0;
+    for (int i = 0; i < 16; ++i) {
+        m |= ((uint64_t) (nib_to_idx[i] & 0xFu)) << (4 * i);
+    }
+    return m;
+}
+
+static bool w3p2_scan_and_register_full(int device, const ggml_tensor * t, const uint8_t * src,
+        rp_w3p2_info & out_info, uint64_t & out_nib_map) {
+    if (!w3p2_tensor_eligible(t)) {
+        return false;
+    }
+    const int64_t ne0   = t->ne[0];
+    const int64_t ne1   = t->ne[1];
+    const int64_t n_sub = ne0 / 32;
+    uint16_t used_mask  = 0;
+    bool     row_same   = true;
+    bool     g64_same   = true;
+    for (int64_t r = 0; r < ne1; ++r) {
+        const uint8_t * rb = src + (size_t) r * (size_t) n_sub * 18;
+        const uint16_t  d0 = (uint16_t) (rb[0] | ((uint16_t) rb[1] << 8));
+        uint16_t        dg = d0;
+        for (int64_t sb = 0; sb < n_sub; ++sb) {
+            const uint8_t * blk = rb + (size_t) sb * 18;
+            const uint16_t  d   = (uint16_t) (blk[0] | ((uint16_t) blk[1] << 8));
+            if (d != d0) { row_same = false; }
+            if ((sb & 1) == 0) { dg = d; }
+            else if (d != dg)  { g64_same = false; }
+            for (int k = 2; k < 18; ++k) {
+                const uint8_t v = blk[k];
+                used_mask |= (uint16_t) ((1u << (v & 0xFu)) | (1u << (v >> 4)));
+            }
+            if (w3p2_popcount16(used_mask) > 8) {
+                return false;
+            }
+        }
+    }
+    if (used_mask == 0 || w3p2_popcount16(used_mask) > 8) {
+        return false;
+    }
+    const uint8_t scale_mode = row_same ? 0 : (g64_same ? 1 : 2);
+    rp_w3p2_info info = {};
+    const size_t need = w3p2_fill_geom(ne0, ne1, scale_mode, info);
+    if (need > repack_gcn_nbytes(t->type, ne0, ne1)) {
+        return false;
+    }
+    uint8_t nib_to_idx[16];
+    w3p2_build_codebook(t->type, used_mask, nib_to_idx, info.lut_lo, info.lut_hi);
+    info.valid  = 1;
+    out_info    = info;
+    out_nib_map = w3p2_pack_nib_map(nib_to_idx);
+    {
+        std::lock_guard<std::mutex> lock(s_w3p2_mutex);
+        s_w3p2[{device, t->data}] = info;
+    }
+    static bool s_w3p2_said = false;
+    if (!s_w3p2_said) {
+        s_w3p2_said = true;
+        GGML_LOG_WARN("q8_repack: detected W3P2 3-bit planar tensor (%s, mode=%u, %zu -> %zu B, lut=0x%08x_%08x)\n",
+            t->name, (unsigned) scale_mode, repack_gcn_nbytes(t->type, ne0, ne1), need, info.lut_hi, info.lut_lo);
+    }
+    return true;
+}
+
+static void w3p2_repack_host(const uint8_t * src, uint8_t * dst, int64_t ne0, int64_t ne1,
+        const rp_w3p2_info & info, uint64_t nib_map) {
+    const int64_t n_sub   = ne0 / 32;
+    const int64_t n_ch128 = ne0 / 128;
+    uint4    * qp = reinterpret_cast<uint4 *>(dst);
+    uint16_t * dp = reinterpret_cast<uint16_t *>(dst + info.d_off);
+    for (int64_t r = 0; r < ne1; ++r) {
+        const uint8_t * rb = src + (size_t) r * (size_t) n_sub * 18;
+        uint4 * qrow = qp + (size_t) r * info.rs_u4;
+        if (info.scale_mode == 0) {
+            dp[r] = (uint16_t) (rb[0] | ((uint16_t) rb[1] << 8));
+        }
+        for (int64_t c = 0; c < n_ch128; ++c) {
+            const uint8_t * b0 = rb + (size_t) (4 * c + 0) * 18;
+            const uint8_t * b1 = rb + (size_t) (4 * c + 1) * 18;
+            const uint8_t * b2 = rb + (size_t) (4 * c + 2) * 18;
+            const uint8_t * b3 = rb + (size_t) (4 * c + 3) * 18;
+            uint4 q2a, q2b;
+            uint2 q1a, q1b;
+            w3p2_pack_chunk64(b0, b1, nib_map, q2a, q1a);
+            w3p2_pack_chunk64(b2, b3, nib_map, q2b, q1b);
+            qrow[c]               = q2a;
+            qrow[n_ch128 + c]     = q2b;
+            qrow[2 * n_ch128 + c] = make_uint4(q1a.x, q1a.y, q1b.x, q1b.y);
+            if (info.scale_mode == 1) {
+                dp[(size_t) r * (2 * n_ch128) + 2 * c + 0] = (uint16_t) (b0[0] | ((uint16_t) b0[1] << 8));
+                dp[(size_t) r * (2 * n_ch128) + 2 * c + 1] = (uint16_t) (b2[0] | ((uint16_t) b2[1] << 8));
+            } else if (info.scale_mode == 2) {
+                dp[(size_t) r * (4 * n_ch128) + 4 * c + 0] = (uint16_t) (b0[0] | ((uint16_t) b0[1] << 8));
+                dp[(size_t) r * (4 * n_ch128) + 4 * c + 1] = (uint16_t) (b1[0] | ((uint16_t) b1[1] << 8));
+                dp[(size_t) r * (4 * n_ch128) + 4 * c + 2] = (uint16_t) (b2[0] | ((uint16_t) b2[1] << 8));
+                dp[(size_t) r * (4 * n_ch128) + 4 * c + 3] = (uint16_t) (b3[0] | ((uint16_t) b3[1] << 8));
+            }
+        }
+    }
+}
+
+static __global__ void repack_w3p2_kernel(
+        const uint8_t * __restrict__ src, uint8_t * __restrict__ dst,
+        const int64_t ne1, const int64_t n_ch128, const uint32_t rs_u4,
+        const size_t d_off, const uint8_t scale_mode, const uint64_t nib_map,
+        const int64_t total) {
+    uint4    * qp = reinterpret_cast<uint4 *>(dst);
+    uint16_t * dp = reinterpret_cast<uint16_t *>(dst + d_off);
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+         i < total; i += (int64_t) gridDim.x * blockDim.x) {
+        const int64_t c   = i % n_ch128;
+        const int64_t row = i / n_ch128;
+        const uint8_t * b0 = src + ((size_t) row * (4 * n_ch128) + 4 * c + 0) * 18;
+        const uint8_t * b1 = src + ((size_t) row * (4 * n_ch128) + 4 * c + 1) * 18;
+        const uint8_t * b2 = src + ((size_t) row * (4 * n_ch128) + 4 * c + 2) * 18;
+        const uint8_t * b3 = src + ((size_t) row * (4 * n_ch128) + 4 * c + 3) * 18;
+        uint4 q2a, q2b;
+        uint2 q1a, q1b;
+        w3p2_pack_chunk64(b0, b1, nib_map, q2a, q1a);
+        w3p2_pack_chunk64(b2, b3, nib_map, q2b, q1b);
+        uint4 * qrow = qp + (size_t) row * rs_u4;
+        qrow[c]               = q2a;
+        qrow[n_ch128 + c]     = q2b;
+        qrow[2 * n_ch128 + c] = make_uint4(q1a.x, q1a.y, q1b.x, q1b.y);
+        if (scale_mode == 0) {
+            if (c == 0) {
+                dp[row] = (uint16_t) (b0[0] | ((uint16_t) b0[1] << 8));
+            }
+        } else if (scale_mode == 1) {
+            dp[(size_t) row * (2 * n_ch128) + 2 * c + 0] = (uint16_t) (b0[0] | ((uint16_t) b0[1] << 8));
+            dp[(size_t) row * (2 * n_ch128) + 2 * c + 1] = (uint16_t) (b2[0] | ((uint16_t) b2[1] << 8));
+        } else {
+            dp[(size_t) row * (4 * n_ch128) + 4 * c + 0] = (uint16_t) (b0[0] | ((uint16_t) b0[1] << 8));
+            dp[(size_t) row * (4 * n_ch128) + 4 * c + 1] = (uint16_t) (b1[0] | ((uint16_t) b1[1] << 8));
+            dp[(size_t) row * (4 * n_ch128) + 4 * c + 2] = (uint16_t) (b2[0] | ((uint16_t) b2[1] << 8));
+            dp[(size_t) row * (4 * n_ch128) + 4 * c + 3] = (uint16_t) (b3[0] | ((uint16_t) b3[1] << 8));
+        }
+    }
+}
+
+static bool w3p2_feed_async(int device, const ggml_tensor * t, const uint8_t * data,
+        size_t offset, size_t size, rp_w3p2_info & out_info, uint64_t & out_nib_map) {
+    if (!w3p2_tensor_eligible(t)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(s_w3p2_mutex);
+    if (offset == 0) {
+        s_w3p2_scan[t] = w3p2_scan();
+        s_w3p2.erase({device, t->data});
+    }
+    auto it = s_w3p2_scan.find(t);
+    if (it == s_w3p2_scan.end()) {
+        return false;
+    }
+    w3p2_scan & s = it->second;
+    if (offset != s.pos) {
+        s.ok = false;
+    }
+    const size_t n_sub = (size_t) t->ne[0] / 32;
+    const size_t end   = offset + size;
+    for (size_t p = offset; s.ok && p < end; ++p) {
+        const size_t  b = p / 18;
+        const size_t  o = p % 18;
+        const uint8_t v = data[p - offset];
+        if (o == 0) {
+            s.lo = v;
+        } else if (o == 1) {
+            const uint16_t d = (uint16_t) (s.lo | ((uint16_t) v << 8));
+            const size_t sb  = b % n_sub;
+            if (sb == 0) {
+                s.d_row = d;
+            } else if (d != s.d_row) {
+                s.row_same = false;
+            }
+            if ((sb & 1) == 0) {
+                s.d_g64 = d;
+            } else if (d != s.d_g64) {
+                s.g64_same = false;
+            }
+        } else {
+            s.used_mask |= (uint16_t) ((1u << (v & 0xFu)) | (1u << (v >> 4)));
+            if (w3p2_popcount16(s.used_mask) > 8) {
+                s.ok = false;
+            }
+        }
+    }
+    s.pos = end;
+    if (s.pos == ggml_nbytes(t)) {
+        bool matched = false;
+        if (s.ok && s.used_mask != 0 && w3p2_popcount16(s.used_mask) <= 8) {
+            const uint8_t scale_mode = s.row_same ? 0 : (s.g64_same ? 1 : 2);
+            rp_w3p2_info info = {};
+            const size_t need = w3p2_fill_geom(t->ne[0], t->ne[1], scale_mode, info);
+            if (need <= repack_gcn_nbytes(t->type, t->ne[0], t->ne[1])) {
+                uint8_t nib_to_idx[16];
+                w3p2_build_codebook(t->type, s.used_mask, nib_to_idx, info.lut_lo, info.lut_hi);
+                info.valid  = 1;
+                out_info    = info;
+                out_nib_map = w3p2_pack_nib_map(nib_to_idx);
+                s_w3p2[{device, t->data}] = info;
+                matched = true;
+                static bool s_w3p2_said_a = false;
+                if (!s_w3p2_said_a) {
+                    s_w3p2_said_a = true;
+                    GGML_LOG_WARN("q8_repack: detected W3P2 3-bit planar tensor (async, %s, mode=%u, %zu -> %zu B, lut=0x%08x_%08x)\n",
+                        t->name, (unsigned) scale_mode, repack_gcn_nbytes(t->type, t->ne[0], t->ne[1]), need, info.lut_hi, info.lut_lo);
+                }
+            }
+        }
+        s_w3p2_scan.erase(it);
+        return matched;
+    }
+    return false;
+}
+
+static void w3p2_purge(int device, const void * base, size_t size) {
+    std::lock_guard<std::mutex> lock(s_w3p2_mutex);
+    const char * lo = (const char *) base;
+    for (auto it = s_w3p2.begin(); it != s_w3p2.end();) {
+        const char * a = (const char *) it->first.second;
+        it = (it->first.first == device && a >= lo && a < lo + size) ? s_w3p2.erase(it) : std::next(it);
+    }
+}
+
+bool ggml_cuda_repack_get_w3p2(const ggml_tensor * t, rp_w3p2_info & out) {
+    if (!w3p2_tensor_eligible(t) || t->buffer == nullptr || !ggml_backend_buft_is_cuda_repack(t->buffer->buft)) {
+        return false;
+    }
+    const int device = ((ggml_backend_cuda_repack_buffer_type_context *) t->buffer->buft->context)->device;
+    std::lock_guard<std::mutex> lock(s_w3p2_mutex);
+    auto it = s_w3p2.find({device, t->data});
+    if (it == s_w3p2.end() || !it->second.valid) {
+        return false;
+    }
+    out = it->second;
+    return true;
+}
+
+bool ggml_cuda_repack_is_w3p2(const ggml_tensor * t) {
+    rp_w3p2_info tmp;
+    return ggml_cuda_repack_get_w3p2(t, tmp);
+}
+
 bool ggml_cuda_repack_is_rowscale(const ggml_tensor * t) {
     if (t->type != GGML_TYPE_Q4_0 || t->view_src != nullptr || !rowscale_enabled() ||
             t->buffer == nullptr || !ggml_backend_buft_is_cuda_repack(t->buffer->buft)) {
@@ -180,7 +552,12 @@ static void repack_and_upload(ggml_backend_buffer_t buffer, ggml_tensor * tensor
     const size_t need       = dst_stride * ne2;
 
     repack_witness(tensor, ctx->device);
-    rowscale_feed(ctx->device, tensor, src, 0, ggml_nbytes(tensor));
+    rp_w3p2_info w3_info = {};
+    uint64_t     w3_map  = 0;
+    const bool   is_w3p2 = w3p2_scan_and_register_full(ctx->device, tensor, src, w3_info, w3_map);
+    if (!is_w3p2) {
+        rowscale_feed(ctx->device, tensor, src, 0, ggml_nbytes(tensor));
+    }
     // Pinned double-buffered upload scratch per device: repack into one slot,
     // launch the H2D asynchronously on a dedicated stream, and only wait when
     // the slot comes around again. Hides the upload behind the next tensor's
@@ -208,7 +585,11 @@ static void repack_and_upload(ggml_backend_buffer_t buffer, ggml_tensor * tensor
     auto pageable_upload = [&](int64_t e_begin, int64_t e_end) {
         std::vector<uint8_t> tmp(dst_stride);
         for (int64_t e = e_begin; e < e_end; e++) {
-            repack_host(tensor->type, src + e * src_stride, tmp.data(), ne0, ne1);
+            if (is_w3p2) {
+                w3p2_repack_host(src + e * src_stride, tmp.data(), ne0, ne1, w3_info, w3_map);
+            } else {
+                repack_host(tensor->type, src + e * src_stride, tmp.data(), ne0, ne1);
+            }
             CUDA_CHECK(cudaMemcpy(dst_base + e * dst_stride, tmp.data(), dst_stride,
                 cudaMemcpyHostToDevice));
         }
@@ -249,8 +630,13 @@ static void repack_and_upload(ggml_backend_buffer_t buffer, ggml_tensor * tensor
             CUDA_CHECK(cudaEventCreateWithFlags(&u.ev, cudaEventDisableTiming));
         }
         for (int64_t e = 0; e < n; e++) {
-            repack_host(tensor->type, src + (e0 + e) * src_stride,
-                u.p + e * dst_stride, ne0, ne1);
+            if (is_w3p2) {
+                w3p2_repack_host(src + (e0 + e) * src_stride,
+                    u.p + e * dst_stride, ne0, ne1, w3_info, w3_map);
+            } else {
+                repack_host(tensor->type, src + (e0 + e) * src_stride,
+                    u.p + e * dst_stride, ne0, ne1);
+            }
         }
         CUDA_CHECK(cudaMemcpyAsync(dst_base + e0 * dst_stride, u.p, bytes,
             cudaMemcpyHostToDevice, s_upl_stream[dev]));
@@ -650,11 +1036,29 @@ void ggml_cuda_repack_set_tensor_async(int device, cudaStream_t stream,
         repack_witness(tensor, device);
     }
     GGML_ASSERT(offset + size <= total);
+    rp_w3p2_info w3_info = {};
+    uint64_t     w3_map  = 0;
+    const bool   is_w3p2 = w3p2_feed_async(device, tensor, (const uint8_t *) data, offset, size, w3_info, w3_map);
     rowscale_feed(device, tensor, (const uint8_t *) data, offset, size);
     CUDA_CHECK(cudaMemcpyAsync(st.scratch + offset, data, size, cudaMemcpyHostToDevice, stream));
     st.received += size;
 
     if (st.received == total) {
+        if (is_w3p2) {
+            const int64_t ne0     = tensor->ne[0];
+            const int64_t ne1     = tensor->ne[1];
+            const int64_t n_ch128 = ne0 / 128;
+            const int64_t n_out   = ne1 * n_ch128;
+            const int     block   = 256;
+            const int     grid    = (int) std::min<int64_t>((n_out + block - 1) / block, 65535);
+            repack_w3p2_kernel<<<grid, block, 0, stream>>>(
+                st.scratch, (uint8_t *) tensor->data, ne1, n_ch128,
+                w3_info.rs_u4, w3_info.d_off, w3_info.scale_mode, w3_map, n_out);
+            CUDA_CHECK(cudaGetLastError());
+            st.cur      = nullptr;
+            st.received = 0;
+            return;
+        }
         const int64_t ne0      = tensor->ne[0];
         const int64_t ne1      = tensor->ne[1];
         const int64_t ne2      = tensor->ne[2];
@@ -883,6 +1287,7 @@ static void ggml_backend_cuda_repack_buffer_free_buffer(ggml_backend_buffer_t bu
     repack_view_cache_purge(ctx->device, ggml_backend_buffer_get_base(buffer),
         ggml_backend_buffer_get_size(buffer));
     rowscale_purge(ctx->device, ggml_backend_buffer_get_base(buffer), ggml_backend_buffer_get_size(buffer));
+    w3p2_purge(ctx->device, ggml_backend_buffer_get_base(buffer), ggml_backend_buffer_get_size(buffer));
     ggml_cuda_set_device(ctx->device);
     ggml_cuda_w4row_purge(ctx->device, ggml_backend_buffer_get_base(buffer), ggml_backend_buffer_get_size(buffer));
     if (s_cuda_free_buffer != nullptr) {

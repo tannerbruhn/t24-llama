@@ -37,6 +37,9 @@ void ggml_cuda_rp_mmv_down_red(ggml_backend_cuda_context & ctx, const ggml_tenso
 // SwiGLU (split, one row, f32) that also writes the activation planes for the next repacked mat-vec; false = not done
 bool ggml_cuda_rp_swiglu_q_enabled();
 bool ggml_cuda_rp_swiglu_q(ggml_backend_cuda_context & ctx, ggml_tensor * glu);
+// Fused SwiGLU + block-FWHT (R4 online Hadamard, block size 256/512/1024/2048/4096) + rp_xcache quantize in one launch
+bool ggml_cuda_rp_swiglu_fwht_q(ggml_backend_cuda_context & ctx, const ggml_tensor * glu,
+        ggml_tensor * fwht_dst, const ggml_tensor * cache_key);
 // small f32 weight (<= 1024 rows) times one f32 column, one workgroup per row
 bool ggml_cuda_rp_f32_mmv_small_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
 void ggml_cuda_rp_f32_mmv_small(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
@@ -44,3 +47,6 @@ void ggml_cuda_rp_f32_mmv_small(ggml_backend_cuda_context & ctx, const ggml_tens
 void ggml_cuda_rp_f32_mmv_small_multi(ggml_backend_cuda_context & ctx, const ggml_tensor * const * mms, int n);
 // claim the activation cache for t (ncols columns of ne00; planes written by the caller); nullptr if unavailable
 char * ggml_cuda_rp_xcache_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * t, int64_t ne00, int64_t ncols = 1);
+// W3P2 3-bit planar narrow-batch mat-vec (handles 1..16 tokens for mul-mat.cu)
+void ggml_cuda_rp_w3p2_mmv_slice(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
+        const ggml_tensor * src1, ggml_tensor * dst);

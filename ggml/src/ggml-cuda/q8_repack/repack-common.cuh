@@ -144,6 +144,46 @@ static __device__ __forceinline__ void rp_iq4nl_expand(
     rp_iq4nl_expand_u32(nib.w, lo.w, hi.w);
 }
 
+// W3P2 (Planar 3-bit) 1-instruction v_perm_b32 unpack of 32 weights (q2_a/q2_b: 2b low crumbs, q1_h: 1b high bits).
+static __device__ __forceinline__ int rp_w3p2_dot32(
+        const uint32_t q2_a, const uint32_t q2_b, const uint32_t q1_h,
+        const uint32_t lut_hi, const uint32_t lut_lo,
+        const uint4 x0, const uint4 x1) {
+    int s = 0;
+    uint32_t w4;
+    w4 = ggml_hip_perm(lut_hi, lut_lo, (q2_a & 0x03030303u)        | ((q1_h << 2) & 0x04040404u));
+    s  = ggml_cuda_dp4a((int) w4, (int) x0.x, s);
+    w4 = ggml_hip_perm(lut_hi, lut_lo, ((q2_a >> 2) & 0x03030303u) | ((q1_h << 1) & 0x04040404u));
+    s  = ggml_cuda_dp4a((int) w4, (int) x0.y, s);
+    w4 = ggml_hip_perm(lut_hi, lut_lo, ((q2_a >> 4) & 0x03030303u) | (q1_h & 0x04040404u));
+    s  = ggml_cuda_dp4a((int) w4, (int) x0.z, s);
+    w4 = ggml_hip_perm(lut_hi, lut_lo, ((q2_a >> 6) & 0x03030303u) | ((q1_h >> 1) & 0x04040404u));
+    s  = ggml_cuda_dp4a((int) w4, (int) x0.w, s);
+    w4 = ggml_hip_perm(lut_hi, lut_lo, (q2_b & 0x03030303u)        | ((q1_h >> 2) & 0x04040404u));
+    s  = ggml_cuda_dp4a((int) w4, (int) x1.x, s);
+    w4 = ggml_hip_perm(lut_hi, lut_lo, ((q2_b >> 2) & 0x03030303u) | ((q1_h >> 3) & 0x04040404u));
+    s  = ggml_cuda_dp4a((int) w4, (int) x1.y, s);
+    w4 = ggml_hip_perm(lut_hi, lut_lo, ((q2_b >> 4) & 0x03030303u) | ((q1_h >> 4) & 0x04040404u));
+    s  = ggml_cuda_dp4a((int) w4, (int) x1.z, s);
+    w4 = ggml_hip_perm(lut_hi, lut_lo, ((q2_b >> 6) & 0x03030303u) | ((q1_h >> 5) & 0x04040404u));
+    s  = ggml_cuda_dp4a((int) w4, (int) x1.w, s);
+    return s;
+}
+
+static __device__ __forceinline__ void rp_w3p2_expand32(
+        const uint32_t q2_a, const uint32_t q2_b, const uint32_t q1_h,
+        const uint32_t lut_hi, const uint32_t lut_lo,
+        uint4 & lo, uint4 & hi) {
+    lo.x = ggml_hip_perm(lut_hi, lut_lo, (q2_a & 0x03030303u)        | ((q1_h << 2) & 0x04040404u));
+    lo.y = ggml_hip_perm(lut_hi, lut_lo, ((q2_a >> 2) & 0x03030303u) | ((q1_h << 1) & 0x04040404u));
+    lo.z = ggml_hip_perm(lut_hi, lut_lo, ((q2_a >> 4) & 0x03030303u) | (q1_h & 0x04040404u));
+    lo.w = ggml_hip_perm(lut_hi, lut_lo, ((q2_a >> 6) & 0x03030303u) | ((q1_h >> 1) & 0x04040404u));
+    hi.x = ggml_hip_perm(lut_hi, lut_lo, (q2_b & 0x03030303u)        | ((q1_h >> 2) & 0x04040404u));
+    hi.y = ggml_hip_perm(lut_hi, lut_lo, ((q2_b >> 2) & 0x03030303u) | ((q1_h >> 3) & 0x04040404u));
+    hi.z = ggml_hip_perm(lut_hi, lut_lo, ((q2_b >> 4) & 0x03030303u) | ((q1_h >> 4) & 0x04040404u));
+    hi.w = ggml_hip_perm(lut_hi, lut_lo, ((q2_b >> 6) & 0x03030303u) | ((q1_h >> 5) & 0x04040404u));
+}
+
 // Q4_0 sub-block: IQ4_NL's nibble layout and lo/hi split, linear values n - 8 instead of a table.
 static __device__ __forceinline__ uint32_t rp_q40_sub8(const uint32_t v) {
     return ((v | 0x80808080u) - 0x08080808u) ^ 0x80808080u;

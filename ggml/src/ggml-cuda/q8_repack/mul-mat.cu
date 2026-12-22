@@ -73,6 +73,15 @@ void ggml_cuda_mul_mat_repacked(ggml_backend_cuda_context & ctx,
         const char * e = getenv("GGML_CUDA_RP_NC_SPLIT");
         return (int64_t) (!e || atoi(e) != 0 ? 2 * MMQ_RP_Q8_MMV_MAX_TOKENS : MMQ_RP_Q8_MMV_MAX_TOKENS);
     }();
+    if (ggml_cuda_repack_is_w3p2(src0)) {
+        if (ne11 <= nc_max_tokens) {
+            ggml_cuda_rp_w3p2_mmv_slice(ctx, src0, src1, dst);
+        } else {
+            const bool ok = ggml_cuda_w3p2_gemm(ctx, src0, w, src1, dst);
+            GGML_ASSERT(ok && "w3p2_gemm failed on W3P2 tensor");
+        }
+        return;
+    }
     if (ne11 >= 1 && ne11 <= nc_max_tokens) {
         // One token, or a narrow batch: plain Q8_1 rows, one weight pass. The
         // tiled path below computes a full 32-wide tile whatever the batch is.
