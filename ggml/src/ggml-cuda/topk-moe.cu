@@ -577,3 +577,245 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
 
     return true;
 }
+
+#if defined(GGML_USE_HIP)
+// Fused MoE F32 router mat-vec + softmax/sigmoid + DPP top-K selection + renormalization in ONE launch (n_rows == 1).
+// Eliminates the separate topk_moe_cuda launch (~12 us/layer on gfx906) via a last-block atomic L2 handoff.
+template <int n_experts>
+static __global__ void __launch_bounds__(256) rp_router_topk_moe_k(
+        const float * __restrict__ w,
+        const float * __restrict__ x,
+        float       * __restrict__ logits,
+        float       * __restrict__ weights,
+        int32_t     * __restrict__ ids,
+        int         * __restrict__ done_cnt,
+        const int                  ne00,
+        const int                  n_expert_used,
+        const float                clamp_val,
+        const float                scale_val,
+        const topk_moe_config      config) {
+#if defined(__gfx906__)
+    constexpr int warp_size = 64;
+    const int row = blockIdx.x;
+    const float4 * w4 = reinterpret_cast<const float4 *>(w + (size_t) row * ne00);
+    const float4 * x4 = reinterpret_cast<const float4 *>(x);
+    const int k4 = ne00 / 4;
+    float acc = 0.0f;
+#pragma unroll 8
+    for (int i = threadIdx.x; i < k4; i += 256) {
+        const float4 a  = w4[i];
+        const float4 b4 = x4[i];
+        acc += a.x * b4.x + a.y * b4.y + a.z * b4.z + a.w * b4.w;
+    }
+    acc = warp_reduce_sum<warp_size>(acc);
+    __shared__ float part[4];
+    __shared__ int   s_last;
+    if ((threadIdx.x & 63) == 0) {
+        part[threadIdx.x >> 6] = acc;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const float sum = (part[0] + part[1]) + (part[2] + part[3]);
+        __scoped_atomic_store_n(&logits[row], sum, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+        const int arr = __scoped_atomic_fetch_add(done_cnt, 1, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE) + 1;
+        s_last = (arr == n_experts) ? 1 : 0;
+    }
+    __syncthreads();
+    if (!s_last || threadIdx.x >= warp_size) {
+        return;
+    }
+
+    const int lane = threadIdx.x;
+    if (lane == 0) {
+        __scoped_atomic_store_n(done_cnt, 0, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+    }
+
+    constexpr int experts_per_thread = calc_experts_per_thread(n_experts, warp_size);
+    float wt[experts_per_thread];
+#pragma unroll
+    for (int i = 0; i < experts_per_thread; ++i) {
+        const int expert = i * warp_size + lane;
+        wt[i] = (n_experts % warp_size == 0 || expert < n_experts)
+            ? __scoped_atomic_load_n(&logits[expert], __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE)
+            : -INFINITY;
+    }
+
+    if (config.use_sigmoid) {
+        sigmoid_warp_inplace<experts_per_thread, false>(wt, n_experts, lane);
+    } else if (config.use_sqrt_softplus) {
+        sqrt_softplus_warp_inplace<experts_per_thread, false>(wt, n_experts, lane);
+    } else {
+        softmax_warp_inplace<experts_per_thread, false>(wt, n_experts, lane);
+    }
+
+#pragma unroll
+    for (int i = 0; i < experts_per_thread; ++i) {
+        if (__isnanf(wt[i])) {
+            wt[i] = -FLT_MAX;
+        }
+    }
+
+    float wt_sum = 0.0f;
+    float output_weights[experts_per_thread];
+#pragma unroll
+    for (int i = 0; i < experts_per_thread; ++i) {
+        output_weights[i] = 0.0f;
+    }
+
+    for (int k = 0; k < n_expert_used; ++k) {
+        float max_val    = wt[0];
+        int   max_expert = lane;
+#pragma unroll
+        for (int i = 1; i < experts_per_thread; ++i) {
+            const int expert = lane + i * warp_size;
+            if ((n_experts % warp_size == 0 || expert < n_experts) && wt[i] > max_val) {
+                max_val    = wt[i];
+                max_expert = expert;
+            }
+        }
+        const float gmax = topk_dpp_wave_max(max_val);
+        const int   gexp = topk_dpp_wave_min(max_val == gmax ? max_expert : INT_MAX);
+        max_val    = gmax;
+        max_expert = gexp;
+
+        if ((max_expert & (warp_size - 1)) == lane) {
+            wt[max_expert / warp_size] = -INFINITY;
+            ids[k] = max_expert;
+            if (config.with_norm) {
+                wt_sum += max_val;
+            }
+        }
+        if ((k & (warp_size - 1)) == lane) {
+            output_weights[k / warp_size] = max_val;
+        }
+    }
+
+    if (config.with_norm) {
+        wt_sum = warp_reduce_sum<warp_size>(wt_sum);
+        wt_sum = max(wt_sum, clamp_val) + config.norm_bias;
+        const float inv_sum = 1.0f / wt_sum;
+#pragma unroll
+        for (int i = 0; i < experts_per_thread; ++i) {
+            output_weights[i] *= inv_sum;
+        }
+    }
+
+#pragma unroll
+    for (int i = 0; i < experts_per_thread; ++i) {
+        const int idx = i * warp_size + lane;
+        if (idx < n_expert_used) {
+            weights[idx] = output_weights[i] * scale_val;
+        }
+    }
+#else
+    GGML_UNUSED_VARS(w, x, logits, weights, ids, done_cnt, ne00, n_expert_used, clamp_val, scale_val, config);
+    NO_DEVICE_CODE;
+#endif
+}
+
+static int * rp_router_topk_done_cnt(ggml_backend_cuda_context & ctx) {
+    static int * d_done[GGML_CUDA_MAX_DEVICES] = {};
+    const int dev = ctx.device;
+    if (d_done[dev] == nullptr) {
+        hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
+        if (hipStreamIsCapturing(ctx.stream(), &cap) == hipSuccess && cap != hipStreamCaptureStatusNone) {
+            return nullptr;
+        }
+        if (cudaMalloc((void **) &d_done[dev], sizeof(int)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            d_done[dev] = nullptr;
+            return nullptr;
+        }
+        CUDA_CHECK(cudaMemset(d_done[dev], 0, sizeof(int)));
+    }
+    return d_done[dev];
+}
+#endif // defined(GGML_USE_HIP)
+
+bool ggml_cuda_rp_router_topk_supported(ggml_backend_cuda_context &     ctx,
+                                        const ggml_tensor *             w_router,
+                                        const ggml_tensor *             x_in,
+                                        const ggml_tensor *             logits,
+                                        const ggml_tensor *             bias,
+                                        const ggml_cuda_topk_moe_args & args) {
+#if defined(GGML_USE_HIP)
+    static const bool enabled = [] { const char * e = getenv("GGML_CUDA_RP_ROUTER_TOPK"); return e == nullptr || atoi(e) != 0; }();
+    if (!enabled) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!GGML_CUDA_CC_IS_GCN(cc)) {
+        return false;
+    }
+    if (bias != nullptr || args.delayed_softmax || args.n_groups > 0) {
+        return false;
+    }
+    if (w_router->type != GGML_TYPE_F32 || x_in->type != GGML_TYPE_F32 || logits->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(w_router) || !ggml_is_contiguous(x_in) || !ggml_is_contiguous(logits) ||
+            w_router->ne[2] != 1 || w_router->ne[3] != 1 || ggml_nrows(x_in) != 1 || logits->ne[1] != 1 ||
+            w_router->ne[0] % 4 != 0 || w_router->ne[0] < 512 || w_router->ne[0] > 16384 ||
+            ((uintptr_t) w_router->data % 16) != 0 || ((uintptr_t) x_in->data % 16) != 0) {
+        return false;
+    }
+    const int64_t n_exp = w_router->ne[1];
+    if (n_exp != 32 && n_exp != 64 && n_exp != 128 && n_exp != 256) {
+        return false;
+    }
+    return rp_router_topk_done_cnt(ctx) != nullptr;
+#else
+    GGML_UNUSED_VARS(ctx, w_router, x_in, logits, bias, args);
+    return false;
+#endif
+}
+
+void ggml_cuda_op_router_topk_moe(ggml_backend_cuda_context &     ctx,
+                                  const ggml_tensor *             w_router,
+                                  const ggml_tensor *             x_in,
+                                  ggml_tensor *                   logits,
+                                  ggml_tensor *                   weights,
+                                  ggml_tensor *                   ids,
+                                  const ggml_tensor *             denom,
+                                  const ggml_tensor *             scale,
+                                  const ggml_cuda_topk_moe_args & args) {
+#if defined(GGML_USE_HIP)
+    const int n_experts     = (int) w_router->ne[1];
+    const int ne00          = (int) w_router->ne[0];
+    const int n_expert_used = (int) weights->ne[1];
+    const float scale_val   = scale ? ggml_get_op_params_f32(scale, 0) : 1.0f;
+    float clamp_val = -INFINITY;
+    float norm_bias = 0.0f;
+    if (denom && denom->op == GGML_OP_SCALE) {
+        norm_bias = ggml_get_op_params_f32(denom, 1);
+    } else if (denom) {
+        clamp_val = ggml_get_op_params_f32(denom, 0);
+    }
+    topk_moe_config config;
+    config.use_sigmoid       = args.sigmoid;
+    config.use_sqrt_softplus = args.sqrt_softplus;
+    config.with_norm         = denom != nullptr;
+    config.delayed_softmax   = false;
+    config.n_groups          = 0;
+    config.n_group_used      = 0;
+    config.norm_bias         = norm_bias;
+
+    int * done_cnt = rp_router_topk_done_cnt(ctx);
+    GGML_ASSERT(done_cnt != nullptr);
+    const float * wd = (const float *) w_router->data;
+    const float * xd = (const float *) x_in->data;
+    float       * ld = (float *) logits->data;
+    float       * wt = (float *) weights->data;
+    int32_t     * id = (int32_t *) ids->data;
+    cudaStream_t  st = ctx.stream();
+    switch (n_experts) {
+        case 32:  rp_router_topk_moe_k<32> <<< 32, 256, 0, st>>>(wd, xd, ld, wt, id, done_cnt, ne00, n_expert_used, clamp_val, scale_val, config); break;
+        case 64:  rp_router_topk_moe_k<64> <<< 64, 256, 0, st>>>(wd, xd, ld, wt, id, done_cnt, ne00, n_expert_used, clamp_val, scale_val, config); break;
+        case 128: rp_router_topk_moe_k<128><<<128, 256, 0, st>>>(wd, xd, ld, wt, id, done_cnt, ne00, n_expert_used, clamp_val, scale_val, config); break;
+        case 256: rp_router_topk_moe_k<256><<<256, 256, 0, st>>>(wd, xd, ld, wt, id, done_cnt, ne00, n_expert_used, clamp_val, scale_val, config); break;
+        default: GGML_ABORT("rp_router_topk_moe: unsupported n_experts %d", n_experts);
+    }
+    CUDA_CHECK(cudaGetLastError());
+#else
+    GGML_UNUSED_VARS(ctx, w_router, x_in, logits, weights, ids, denom, scale, args);
+    GGML_ABORT("rp_router_topk_moe requires HIP");
+#endif
+}

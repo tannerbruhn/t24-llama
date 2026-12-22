@@ -32,3 +32,20 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
                                    const ggml_tensor * weights,
                                    const ggml_tensor * logits,
                                    const ggml_tensor * ids);
+
+bool ggml_cuda_rp_router_topk_supported(ggml_backend_cuda_context &     ctx,
+                                        const ggml_tensor *             w_router,
+                                        const ggml_tensor *             x_in,
+                                        const ggml_tensor *             logits,
+                                        const ggml_tensor *             bias,
+                                        const ggml_cuda_topk_moe_args & args);
+
+void ggml_cuda_op_router_topk_moe(ggml_backend_cuda_context &     ctx,
+                                  const ggml_tensor *             w_router,
+                                  const ggml_tensor *             x_in,
+                                  ggml_tensor *                   logits,
+                                  ggml_tensor *                   weights,
+                                  ggml_tensor *                   ids,
+                                  const ggml_tensor *             denom,
+                                  const ggml_tensor *             scale,
+                                  const ggml_cuda_topk_moe_args & args);

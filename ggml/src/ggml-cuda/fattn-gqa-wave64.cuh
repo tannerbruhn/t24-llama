@@ -210,7 +210,10 @@ static __global__ void flash_attn_gqa_wave64_kernel(
         const int64_t v_s2,
         const int64_t v_s3,
         const int64_t m_s3,
-        const int     mask_ne3) {
+        const int     mask_ne3,
+        int8_t      * __restrict__ rq,
+        half2       * __restrict__ rqd,
+        const int     fwht_n) {
 #if defined(__gfx906__) && defined(FAST_FP16_AVAILABLE)
     constexpr int NBLK    = D / 32;            // 4 for D=128, 8 for D=256
     constexpr int LPD_K   = NBLK;              // 4 lanes/tok for D=128, 8 for D=256
@@ -613,24 +616,72 @@ static __global__ void flash_attn_gqa_wave64_kernel(
                 v6 = fattn_normalize(v6, lg); v7 = fattn_normalize(v7, lg);
             }
 
+            // Reuse dead sQ LDS buffer when 1-pass epilogue also needs FWHT-64 and/or rp_xcache quantization.
+            float * write_ptr = (n_splits == 1 && (rq != nullptr || fwht_n == 64))
+                ? reinterpret_cast<float *>(sQ) : out_head;
             if constexpr (type_KV == GGML_TYPE_Q4_0) {
-                *reinterpret_cast<float4 *>(out_head + blk_v * 32 + sub_v * 4)      = make_float4(v0, v1, v2, v3);
-                *reinterpret_cast<float4 *>(out_head + blk_v * 32 + 16 + sub_v * 4) = make_float4(v4, v5, v6, v7);
+                *reinterpret_cast<float4 *>(write_ptr + blk_v * 32 + sub_v * 4)      = make_float4(v0, v1, v2, v3);
+                *reinterpret_cast<float4 *>(write_ptr + blk_v * 32 + 16 + sub_v * 4) = make_float4(v4, v5, v6, v7);
             } else {
-                *reinterpret_cast<float4 *>(out_head + blk_v * 32 + sub_v * 8)     = make_float4(v0, v1, v2, v3);
-                *reinterpret_cast<float4 *>(out_head + blk_v * 32 + sub_v * 8 + 4) = make_float4(v4, v5, v6, v7);
+                *reinterpret_cast<float4 *>(write_ptr + blk_v * 32 + sub_v * 8)     = make_float4(v0, v1, v2, v3);
+                *reinterpret_cast<float4 *>(write_ptr + blk_v * 32 + sub_v * 8 + 4) = make_float4(v4, v5, v6, v7);
             }
+        }
+
+        if (n_splits == 1 && (rq != nullptr || fwht_n == 64)) {
+            fa_w64_wave_fence();
+            const int head  = head0 + g;
+            const int j_dst = seq * n_head_q + head;
+            float * out_head = dst_out + (int64_t) j_dst * D;
+            const float * s_ep = reinterpret_cast<const float *>(sQ);
+#pragma unroll
+            for (int c = 0; c < D / 64; ++c) {
+                const int d_idx = c * 64 + lane;
+                float val = s_ep[d_idx];
+                if (fwht_n == 64) {
+                    val *= 0.125f;
+#pragma unroll
+                    for (int h = 1; h < 64; h *= 2) {
+                        const float v2 = __shfl_xor(val, h, 64);
+                        val = (lane & h) == 0 ? (val + v2) : (v2 - val);
+                    }
+                }
+                out_head[d_idx] = val;
+                if (rq != nullptr) {
+                    const int gi = j_dst * D + d_idx;
+                    float amax = fabsf(val);
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) {
+                        amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+                    }
+                    const float dq = amax / 127.0f;
+                    const int   qv = amax == 0.0f ? 0 : (int) roundf(val / dq);
+                    int sq = qv;
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) {
+                        sq += __shfl_xor(sq, o, 32);
+                    }
+                    rq[gi] = (int8_t) qv;
+                    if ((lane & 31) == 0) {
+                        half2 o;
+                        *reinterpret_cast<__half *>(&o) = __float2half(dq);
+                        *(reinterpret_cast<int16_t *>(&o) + 1) = (int16_t) sq;
+                        rqd[gi >> 5] = o;
+                    }
+                }
+            }
+            fa_w64_wave_fence();
         }
     }
 #else
     GGML_UNUSED_VARS(Q, K_base, V_base, mask, sinks, dst_out, dst_meta, scale, n_kv, gqa_ratio,
-        n_head_q, n_head_kv, q_s2, q_s3, k_s1, k_s2, k_s3, v_s1, v_s2, v_s3, m_s3, mask_ne3);
+        n_head_q, n_head_kv, q_s2, q_s3, k_s1, k_s2, k_s3, v_s1, v_s2, v_s3, m_s3, mask_ne3, rq, rqd, fwht_n);
     NO_DEVICE_CODE;
 #endif
 }
 
 template <int D, int G, ggml_type type_KV>
-static void launch_fattn_gqa_wave64(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+static void launch_fattn_gqa_wave64(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool force_pb1 = false) {
     const ggml_tensor * rp_fa_q_t      = ctx.rp_fa_q_t;
     const int           rp_fa_fwht_n   = ctx.rp_fa_fwht_n;
     ggml_tensor *       rp_fa_fwht_dst = ctx.rp_fa_fwht_dst;
@@ -671,9 +722,28 @@ static void launch_fattn_gqa_wave64(ggml_backend_cuda_context & ctx, ggml_tensor
     const int min_toks    = min_toks_env > 0 ? min_toks_env : 128;
     const int max_by_kv   = std::max(1, (n_kv + min_toks - 1) / min_toks);
     const int target_splits = std::max(1, (nsm * std::max(4, target_wpcu) + n_kv_groups - 1) / n_kv_groups);
-    int parallel_blocks   = std::min(max_splits, std::min(max_by_kv, target_splits));
-    if ((rp_fa_q_t != nullptr || rp_fa_fwht_n != 0) && parallel_blocks == 1 && n_kv >= 16) {
-        parallel_blocks = 2;
+    int parallel_blocks   = force_pb1 ? 1 : std::min(max_splits, std::min(max_by_kv, target_splits));
+
+    int8_t * rq  = nullptr;
+    half2  * rqd = nullptr;
+    float  * final_dst = (float *) dst->data;
+    int      final_fwht_n = 0;
+    if (rp_fa_fwht_n == 64 && rp_fa_fwht_dst != nullptr &&
+            D % 64 == 0 && Q->ne[1] == 1 && Q->ne[3] == 1 &&
+            ggml_is_contiguous(dst) && ggml_is_contiguous(rp_fa_fwht_dst) &&
+            ggml_nelements(rp_fa_fwht_dst) == ggml_nelements(dst)) {
+        final_dst = (float *) rp_fa_fwht_dst->data;
+        final_fwht_n = 64;
+        ctx.rp_fa_fwht_consumed = true;
+    }
+    const ggml_tensor * q_owner = final_fwht_n != 0 ? rp_fa_fwht_dst : dst;
+    if (rp_fa_q_t != nullptr && D % 32 == 0 && Q->ne[1] == 1 && Q->ne[3] == 1 && rp_fa_q_t->data == q_owner->data &&
+            ggml_nelements(rp_fa_q_t) == ggml_nelements(q_owner) && ggml_is_contiguous(q_owner)) {
+        char * xb = ggml_cuda_rp_xcache_claim(ctx, rp_fa_q_t, ggml_nelements(rp_fa_q_t));
+        if (xb != nullptr) {
+            rq  = (int8_t *) xb;
+            rqd = (half2 *) (xb + ggml_nelements(rp_fa_q_t));
+        }
     }
 
     ggml_cuda_pool & pool = ctx.pool();
@@ -694,7 +764,7 @@ static void launch_fattn_gqa_wave64(ggml_backend_cuda_context & ctx, ggml_tensor
         (const char  *) V->data,
         mask  ? (const half  *) mask->data  : nullptr,
         sinks ? (const float *) sinks->data : nullptr,
-        parallel_blocks > 1 ? dst_tmp.ptr : (float *) dst->data,
+        parallel_blocks > 1 ? dst_tmp.ptr : final_dst,
         dst_tmp_meta.ptr,
         scale, n_kv, gqa_ratio, n_gqa_tiles, n_head_q, n_head_kv,
         (int64_t) (Q->nb[2] / sizeof(float)),
@@ -702,37 +772,18 @@ static void launch_fattn_gqa_wave64(ggml_backend_cuda_context & ctx, ggml_tensor
         (int64_t) K->nb[1], (int64_t) K->nb[2], (int64_t) K->nb[3],
         (int64_t) V->nb[1], (int64_t) V->nb[2], (int64_t) V->nb[3],
         mask ? (int64_t) (mask->nb[3] / sizeof(half)) : 0,
-        mask ? (int) mask->ne[3] : 1);
+        mask ? (int) mask->ne[3] : 1,
+        parallel_blocks == 1 ? rq : nullptr,
+        parallel_blocks == 1 ? rqd : nullptr,
+        parallel_blocks == 1 ? final_fwht_n : 0);
     CUDA_CHECK(cudaGetLastError());
 
     if (parallel_blocks > 1) {
         const dim3 block_combine(D, 1, 1);
         const dim3 grid_combine(1, (unsigned) n_head_q, (unsigned) n_seq);
         const size_t shmem_combine = (size_t) parallel_blocks * sizeof(float2);
-
-        int8_t * rq  = nullptr;
-        half2  * rqd = nullptr;
-        float  * combine_dst = (float *) dst->data;
-        int      combine_fwht_n = 0;
-        if (rp_fa_fwht_n == 64 && rp_fa_fwht_dst != nullptr &&
-                D % 64 == 0 && Q->ne[1] == 1 && Q->ne[3] == 1 &&
-                ggml_is_contiguous(dst) && ggml_is_contiguous(rp_fa_fwht_dst) &&
-                ggml_nelements(rp_fa_fwht_dst) == ggml_nelements(dst)) {
-            combine_dst = (float *) rp_fa_fwht_dst->data;
-            combine_fwht_n = 64;
-            ctx.rp_fa_fwht_consumed = true;
-        }
-        const ggml_tensor * q_owner = combine_fwht_n != 0 ? rp_fa_fwht_dst : dst;
-        if (rp_fa_q_t != nullptr && D % 32 == 0 && Q->ne[1] == 1 && Q->ne[3] == 1 && rp_fa_q_t->data == q_owner->data &&
-                ggml_nelements(rp_fa_q_t) == ggml_nelements(q_owner) && ggml_is_contiguous(q_owner)) {
-            char * xb = ggml_cuda_rp_xcache_claim(ctx, rp_fa_q_t, ggml_nelements(rp_fa_q_t));
-            if (xb != nullptr) {
-                rq  = (int8_t *) xb;
-                rqd = (half2 *) (xb + ggml_nelements(rp_fa_q_t));
-            }
-        }
         flash_attn_combine_results<D><<<grid_combine, block_combine, shmem_combine, stream>>>(
-            dst_tmp.ptr, dst_tmp_meta.ptr, combine_dst, parallel_blocks, rq, rqd, combine_fwht_n);
+            dst_tmp.ptr, dst_tmp_meta.ptr, final_dst, parallel_blocks, rq, rqd, final_fwht_n);
         CUDA_CHECK(cudaGetLastError());
     }
 }
@@ -786,25 +837,31 @@ static bool ggml_cuda_fattn_gqa_wave64_try(ggml_backend_cuda_context & ctx, ggml
     if (K->type != GGML_TYPE_Q4_0 && K->type != GGML_TYPE_Q8_0 && K->type != GGML_TYPE_F16) {
         return false;
     }
-    static const int min_kv_env = [] { const char * e = getenv("GGML_CUDA_FA_WAVE64_MIN_KV"); return e ? atoi(e) : -1; }();
-    // Empirically measured on MI50 (gfx906):
-    // - Q4_0/Q8_0 with G<=4 (e.g. Qwen3-8B): wins from d4k+ (d8k 100.7 vs 99.7, d32k 71.6 vs 60.7, +18.0%).
-    // - Q4_0 with G>4 (30B-A3B G=8, 27B G=6) or D=256 Q8_0 (27B): wins from d16k+.
-    // - Q8_0 with G==8 (30B-A3B): fattn-tile wins at d8k-d32k (2xG4 Q8_0 KV footprint exceeds L2 reuse).
-    if (min_kv_env < 0 && K->type == GGML_TYPE_Q8_0 && gqa_ratio == 8) {
-        return false;
-    }
-    const int min_kv = (min_kv_env >= 0) ? min_kv_env :
-        ((K->type != GGML_TYPE_F16 && gqa_ratio <= 4) ? 4096 : 16384);
-    if (K->ne[1] < min_kv) {
-        return false;
+    static const int min_kv_env   = [] { const char * e = getenv("GGML_CUDA_FA_WAVE64_MIN_KV");   return e ? atoi(e) : -1; }();
+    static const int short_kv_env = [] { const char * e = getenv("GGML_CUDA_FA_WAVE64_SHORT_KV"); return e ? atoi(e) : 0; }();
+    // 1-pass short-context path: eliminates the separate flash_attn_combine_results launch (~9-10 us/layer)
+    // and runs optional FWHT-64 + rp_xcache quantization directly in the wave64 epilogue.
+    const bool use_short_pb1 = (short_kv_env > 0 && Q->ne[3] == 1 && K->ne[1] <= short_kv_env);
+    if (!use_short_pb1) {
+        // Empirically measured on MI50 (gfx906):
+        // - Q4_0/Q8_0 with G<=4 (e.g. Qwen3-8B): wins from d4k+ (d8k 100.7 vs 99.7, d32k 71.6 vs 60.7, +18.0%).
+        // - Q4_0 with G>4 (30B-A3B G=8, 27B G=6) or D=256 Q8_0 (27B): wins from d16k+.
+        // - Q8_0 with G==8 (30B-A3B): fattn-tile wins at d8k-d32k (2xG4 Q8_0 KV footprint exceeds L2 reuse).
+        if (min_kv_env < 0 && K->type == GGML_TYPE_Q8_0 && gqa_ratio == 8) {
+            return false;
+        }
+        const int min_kv = (min_kv_env >= 0) ? min_kv_env :
+            ((K->type != GGML_TYPE_F16 && gqa_ratio <= 4) ? 4096 : 16384);
+        if (K->ne[1] < min_kv) {
+            return false;
+        }
     }
 
     // G=8 splits cleanly into 2 x G=4 blocks sharing the same KV split hot in L2 cache,
     // halving per-wave VALU work and cutting flash_attn_combine_results splits in half.
 #define FA_W64_DISPATCH(DD, TT) \
-    if (gqa_ratio <= 4 || gqa_ratio == 8) { launch_fattn_gqa_wave64<DD, 4, TT>(ctx, dst); return true; } \
-    else                                  { launch_fattn_gqa_wave64<DD, 6, TT>(ctx, dst); return true; }
+    if (gqa_ratio <= 4 || gqa_ratio == 8) { launch_fattn_gqa_wave64<DD, 4, TT>(ctx, dst, use_short_pb1); return true; } \
+    else                                  { launch_fattn_gqa_wave64<DD, 6, TT>(ctx, dst, use_short_pb1); return true; }
 
     if (D == 128) {
         if (K->type == GGML_TYPE_Q4_0) { FA_W64_DISPATCH(128, GGML_TYPE_Q4_0) }

@@ -3197,6 +3197,64 @@ static int ggml_cuda_try_fuse_rp_q4_multi(ggml_backend_cuda_context * cuda_ctx, 
 
 // gfx906 repack: up to RP_Q4_MAX_MATS consecutive single-token small F32 mat-vecs sharing src1 (e.g. GDN beta+alpha)
 // run as one launch. View/no-op nodes between them are allowed; anything else ends the group.
+static int ggml_cuda_try_fuse_rp_router_topk(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (i + 2 >= cgraph->n_nodes || !cuda_ctx->stream_context().concurrent_events.empty()) {
+        return 0;
+    }
+    ggml_tensor * mm   = cgraph->nodes[i];
+    ggml_tensor * next = cgraph->nodes[i + 1];
+    if (mm->op != GGML_OP_MUL_MAT ||
+            (next->op != GGML_OP_UNARY && next->op != GGML_OP_SOFT_MAX) ||
+            next->src[0] != mm) {
+        return 0;
+    }
+    ggml_cuda_topk_moe_args args;
+    if (!ggml_cuda_topk_moe_fusion(cgraph, i + 1, args) || args.delayed_softmax || args.prob_bias || args.n_groups > 0) {
+        return 0;
+    }
+    if (!ggml_cuda_rp_router_topk_supported(*cuda_ctx, mm->src[0], mm->src[1], mm, nullptr, args)) {
+        return 0;
+    }
+
+    std::vector<ggml_op> ops;
+    ops.reserve(14);
+    ops.push_back(GGML_OP_MUL_MAT);
+    if (args.sigmoid) {
+        ops.insert(ops.end(), { GGML_OP_UNARY });
+    } else if (args.sqrt_softplus) {
+        ops.insert(ops.end(), { GGML_OP_UNARY, GGML_OP_SQRT });
+    } else {
+        ops.insert(ops.end(), { GGML_OP_SOFT_MAX });
+    }
+    ops.push_back(GGML_OP_RESHAPE);
+    ops.insert(ops.end(), { GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS });
+    int out_nodes[2];
+    out_nodes[0] = i + (int) ops.size() - 2;
+    ggml_tensor * ids = cgraph->nodes[out_nodes[0]];
+
+    const ggml_tensor * denom = nullptr;
+    const ggml_tensor * scale = nullptr;
+    if (args.norm) {
+        ops.insert(ops.end(), { GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, args.norm_bias ? GGML_OP_SCALE : GGML_OP_CLAMP,
+                                GGML_OP_DIV, GGML_OP_RESHAPE });
+        denom = cgraph->nodes[i + (int) ops.size() - 3];
+    }
+    if (args.scale) {
+        ops.insert(ops.end(), { GGML_OP_SCALE });
+        scale = cgraph->nodes[i + (int) ops.size() - 1];
+    }
+    out_nodes[1] = i + (int) ops.size() - 1;
+    ggml_tensor * weights = cgraph->nodes[out_nodes[1]];
+
+    if (!ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) ||
+            !ggml_cuda_should_use_topk_moe(next, mm, weights, ids) ||
+            !ggml_cuda_check_fusion_memory_ranges(cgraph, i, ops.size(), out_nodes, 2, mm->src[1])) {
+        return 0;
+    }
+    ggml_cuda_op_router_topk_moe(*cuda_ctx, mm->src[0], mm->src[1], mm, weights, ids, denom, scale, args);
+    return (int) ops.size() - 1;
+}
+
 static int ggml_cuda_try_fuse_rp_f32_mmv_small_multi(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 #if defined(GGML_USE_HIP)
     if (!GGML_CUDA_CC_IS_GCN(ggml_cuda_info().devices[cuda_ctx->device].cc) ||
@@ -3606,6 +3664,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             return n;
         }
         if (int n = ggml_cuda_try_fuse_rp_q4_multi(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+        if (int n = ggml_cuda_try_fuse_rp_router_topk(cuda_ctx, cgraph, i)) {
             return n;
         }
         if (int n = ggml_cuda_try_fuse_rp_f32_mmv_small_multi(cuda_ctx, cgraph, i)) {
