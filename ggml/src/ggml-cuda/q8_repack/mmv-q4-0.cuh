@@ -16,6 +16,19 @@ void ggml_cuda_rp_q4_0_mmv_multi(ggml_backend_cuda_context & ctx, const ggml_ten
 bool ggml_cuda_rp_add_enabled();
 void ggml_cuda_rp_q4_0_mmv_add(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const ggml_tensor * residual,
         ggml_tensor * out);
+// one supported mat-vec (1..8 cols) followed by SCALE(mm, s) (bias == 0): writes s * mm to out in one launch
+void ggml_cuda_rp_q4_0_mmv_scale(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, ggml_tensor * scale_out);
+// qwen4exp HC mega-fusion: SILU(lo) -> MUL_MAT(w_up, lo) -> DSV4_HC_PRE<gated>(xn, gate, s) + rp_xcache(mixed), 1..8 tokens
+bool ggml_cuda_rp_hc_up_pre_q_supported(const ggml_tensor * silu, const ggml_tensor * mm, const ggml_tensor * hc_pre);
+void ggml_cuda_rp_hc_up_pre_q(ggml_backend_cuda_context & ctx, const ggml_tensor * silu, const ggml_tensor * mm,
+        ggml_tensor * hc_pre);
+// qwen4exp/qwen3next shared-expert epilogue: ADD(moe_out, MUL(shexp, SIGMOID(MUL_MAT(w_gate, cur)))) in 1 launch
+void ggml_cuda_rp_shexp_gate_mul_add(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * cur,
+        const ggml_tensor * shexp, const ggml_tensor * moe_out, ggml_tensor * dst);
+// small f16 weight (<= 1024 rows, e.g. Qwen4 indexer q/k) times 1..8 f32 columns
+bool ggml_cuda_rp_f16_mmv_small_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
+void ggml_cuda_rp_f16_mmv_small(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        ggml_tensor * dst);
 // MUL_MAT_ID, one or more tokens (1..8), repacked Q4_0/Q8_0/IQ4_NL/Q4_1 experts
 bool ggml_cuda_rp_q4_0_mmv_id_supported(const ggml_tensor * mm);
 bool ggml_cuda_rp_q4_0_mmv_id_mt_supported(const ggml_tensor * mm);
@@ -46,7 +59,8 @@ void ggml_cuda_rp_f32_mmv_small(ggml_backend_cuda_context & ctx, const ggml_tens
         ggml_tensor * dst);
 void ggml_cuda_rp_f32_mmv_small_multi(ggml_backend_cuda_context & ctx, const ggml_tensor * const * mms, int n);
 // claim the activation cache for t (ncols columns of ne00; planes written by the caller); nullptr if unavailable
-char * ggml_cuda_rp_xcache_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * t, int64_t ne00, int64_t ncols = 1);
+char * ggml_cuda_rp_xcache_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * t, int64_t ne00, int64_t ncols = 1,
+        const void * avoid_buf = nullptr);
 // W3P2 3-bit planar narrow-batch mat-vec (handles 1..16 tokens for mul-mat.cu)
 void ggml_cuda_rp_w3p2_mmv_slice(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
         const ggml_tensor * src1, ggml_tensor * dst);

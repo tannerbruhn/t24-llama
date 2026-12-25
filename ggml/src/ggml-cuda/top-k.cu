@@ -317,6 +317,124 @@ static void top_k_argsort_cuda(
     }
 }
 
+static __global__ void top_k_iota_k(int * __restrict__ dst, const int ncols, const int nrows) {
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    const int row = blockIdx.y;
+    if (col < ncols && row < nrows) {
+        dst[(size_t) row * ncols + col] = col;
+    }
+}
+
+// Single-launch 4-pass 8-bit in-LDS radix top-k (1 block of 256 threads per row, 1 KiB LDS, zero pool allocs).
+// Replaces both slow single-block bitonic argsort (ncols <= 1024) and 10-launch multi-pass radix top-k on HIP.
+static __global__ void __launch_bounds__(256) top_k_radix_single_k(
+        const float * __restrict__ src,
+        int         * __restrict__ dst,
+        const int                  ncols,
+        const int                  k) {
+    constexpr int BLOCK_SIZE = 256;
+    constexpr int NBINS      = 256;
+    constexpr int warp_size  = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps     = BLOCK_SIZE / warp_size;
+
+    const int row  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int lane = tid % warp_size;
+    const int warp = tid / warp_size;
+
+    const float * row_src = src + (size_t) row * ncols;
+    int         * row_dst = dst + (size_t) row * k;
+
+    __shared__ int      s_hist[NBINS];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_mask;
+    __shared__ int      s_rank;
+    __shared__ int      s_greater_cnt;
+    __shared__ int      s_warp_ties[nwarps];
+
+    if (tid == 0) {
+        s_prefix      = 0u;
+        s_mask        = 0u;
+        s_rank        = k;
+        s_greater_cnt = 0;
+    }
+    __syncthreads();
+
+#pragma unroll 1
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        s_hist[tid] = 0;
+        __syncthreads();
+
+        const uint32_t prefix = s_prefix;
+        const uint32_t mask   = s_mask;
+        for (int col = tid; col < ncols; col += BLOCK_SIZE) {
+            const uint32_t key = top_k_float_to_ordered(row_src[col]);
+            if ((key & mask) == prefix) {
+                atomicAdd(&s_hist[(key >> shift) & 255u], 1);
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            int rank = s_rank;
+            int bin  = NBINS - 1;
+            while (bin > 0 && s_hist[bin] < rank) {
+                rank -= s_hist[bin--];
+            }
+            s_prefix = prefix | ((uint32_t) bin << shift);
+            s_mask   = mask   | (0xFFu << shift);
+            s_rank   = rank;
+        }
+        __syncthreads();
+    }
+
+    const uint32_t threshold = s_prefix;
+    const int      rank      = s_rank;
+
+    if (rank < k) {
+        for (int col = tid; col < ncols; col += BLOCK_SIZE) {
+            const uint32_t key = top_k_float_to_ordered(row_src[col]);
+            if (key > threshold) {
+                const int pos = atomicAdd(&s_greater_cnt, 1);
+                row_dst[pos] = col;
+            }
+        }
+    }
+
+    int ties_emitted = 0;
+    for (int tile = 0; tile < ncols && ties_emitted < rank; tile += BLOCK_SIZE) {
+        const int  col    = tile + tid;
+        const bool is_tie = col < ncols && top_k_float_to_ordered(row_src[col]) == threshold;
+
+        const ggml_cuda_thread_mask_t mask_w = ggml_cuda_ballot(is_tie);
+        const int w_cnt = ggml_cuda_popc(mask_w);
+        if (lane == 0) {
+            s_warp_ties[warp] = w_cnt;
+        }
+        __syncthreads();
+
+        int w_off = ties_emitted;
+        int tile_total = 0;
+#pragma unroll
+        for (int w = 0; w < nwarps; ++w) {
+            if (w < warp) {
+                w_off += s_warp_ties[w];
+            }
+            tile_total += s_warp_ties[w];
+        }
+
+        if (is_tie) {
+            const ggml_cuda_thread_mask_t lower_mask = ((ggml_cuda_thread_mask_t) 1 << lane) - 1;
+            const int tie_pos = w_off + ggml_cuda_popc(mask_w & lower_mask);
+            if (tie_pos < rank) {
+                row_dst[k - rank + tie_pos] = col;
+            }
+        }
+        ties_emitted += tile_total;
+        __syncthreads();
+    }
+}
+
 void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0   = dst->src[0];
     const float *       src0_d = (const float *) src0->data;
@@ -332,6 +450,29 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t    nrows = ggml_nrows(src0);
     const int64_t    k     = dst->ne[0];
     ggml_cuda_pool & pool  = ctx.pool();
+
+    if (k <= 0 || ncols <= 0 || nrows <= 0) {
+        return;
+    }
+
+#if defined(GGML_USE_HIP)
+    static const bool fast_top_k = [] {
+        const char * e = getenv("GGML_CUDA_TOP_K_FAST");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    if (fast_top_k) {
+        if (k >= ncols) {
+            const dim3 block(256, 1, 1);
+            const dim3 grid((unsigned) ((ncols + 255) / 256), (unsigned) nrows, 1);
+            top_k_iota_k<<<grid, block, 0, stream>>>(dst_d, (int) ncols, (int) nrows);
+            return;
+        }
+        if (ncols <= 1024) {
+            top_k_radix_single_k<<<(unsigned) nrows, 256, 0, stream>>>(src0_d, dst_d, (int) ncols, (int) k);
+            return;
+        }
+    }
+#endif
 
     const int device = ggml_cuda_get_device();
 

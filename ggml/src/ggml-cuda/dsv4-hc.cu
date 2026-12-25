@@ -146,7 +146,118 @@ static __global__ void dsv4_hc_pre(
     dst[i0*sd0 + it*sd1] = ggml_cuda_cast<T>(scale * sum);
 }
 
+template <bool gated>
+static __global__ void dsv4_hc_pre_f32x4(
+        const float * __restrict__ x,
+        const float * __restrict__ weights,
+        float * __restrict__ dst,
+        int64_t n_embd4,
+        int64_t hc,
+        int64_t n_tokens,
+        int64_t sx1_4,
+        int64_t sx2_4,
+        int64_t sw0,
+        int64_t sw1_4,
+        int64_t sw2_4,
+        int64_t sd1_4,
+        float   scale) {
+    const int64_t ir = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t nr = n_embd4 * n_tokens;
+    if (ir >= nr) {
+        return;
+    }
+    const int64_t i0 = ir % n_embd4;
+    const int64_t it = ir / n_embd4;
+    const float4 * x4 = reinterpret_cast<const float4 *>(x);
+    float4 *       d4 = reinterpret_cast<float4 *>(dst);
+
+    float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if constexpr (gated) {
+        const float4 * w4 = reinterpret_cast<const float4 *>(weights);
+        for (int64_t ih = 0; ih < hc; ++ih) {
+            const float4 xv = x4[i0 + ih * sx1_4 + it * sx2_4];
+            const float4 gv = w4[i0 + ih * sw1_4 + it * sw2_4];
+            sum.x += xv.x * (1.0f / (1.0f + expf(-gv.x)));
+            sum.y += xv.y * (1.0f / (1.0f + expf(-gv.y)));
+            sum.z += xv.z * (1.0f / (1.0f + expf(-gv.z)));
+            sum.w += xv.w * (1.0f / (1.0f + expf(-gv.w)));
+        }
+    } else {
+        for (int64_t ih = 0; ih < hc; ++ih) {
+            const float4 xv = x4[i0 + ih * sx1_4 + it * sx2_4];
+            const float  wv = weights[ih * sw0 + it * sw1_4];
+            sum.x += xv.x * wv;
+            sum.y += xv.y * wv;
+            sum.z += xv.z * wv;
+            sum.w += xv.w * wv;
+        }
+    }
+    d4[i0 + it * sd1_4] = make_float4(scale * sum.x, scale * sum.y, scale * sum.z, scale * sum.w);
+}
+
 // gated: post = gate_scale_out*sigmoid(gate_scale_in*post), the fused SCALE -> SIGMOID -> SCALE chain of qwen4exp
+template <bool has_comb, bool gated>
+static __global__ void dsv4_hc_post_f32x4(
+        const float * __restrict__ x,
+        const float * __restrict__ residual,
+        const float * __restrict__ post,
+        const float * __restrict__ comb,
+        float * __restrict__ dst,
+        int64_t n_embd4,
+        int64_t hc,
+        int64_t n_tokens,
+        int64_t sx1_4,
+        int64_t sr1_4,
+        int64_t sr2_4,
+        int64_t sp0,
+        int64_t sp1,
+        int64_t sc0,
+        int64_t sc1,
+        int64_t sc2,
+        int64_t sd1_4,
+        int64_t sd2_4,
+        float gate_scale_in,
+        float gate_scale_out) {
+    const int64_t ir = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t nr = n_embd4 * hc * n_tokens;
+    if (ir >= nr) {
+        return;
+    }
+    const int64_t i0   = ir % n_embd4;
+    const int64_t t1   = ir / n_embd4;
+    const int64_t idst = t1 % hc;
+    const int64_t it   = t1 / hc;
+
+    float p = post[idst * sp0 + it * sp1];
+    if constexpr (gated) {
+        p = gate_scale_out * (1.0f / (1.0f + expf(-(gate_scale_in * p))));
+    }
+
+    const float4 * x4 = reinterpret_cast<const float4 *>(x);
+    const float4 * r4 = reinterpret_cast<const float4 *>(residual);
+    float4 *       d4 = reinterpret_cast<float4 *>(dst);
+
+    const float4 xv = x4[i0 + it * sx1_4];
+    float4 sum = make_float4(xv.x * p, xv.y * p, xv.z * p, xv.w * p);
+    if constexpr (has_comb) {
+        for (int64_t isrc = 0; isrc < hc; ++isrc) {
+            const float  c  = comb[idst * sc0 + isrc * sc1 + it * sc2];
+            const float4 rv = r4[i0 + isrc * sr1_4 + it * sr2_4];
+            sum.x += rv.x * c;
+            sum.y += rv.y * c;
+            sum.z += rv.z * c;
+            sum.w += rv.w * c;
+        }
+    } else {
+        const float4 rv = r4[i0 + idst * sr1_4 + it * sr2_4];
+        sum.x += rv.x;
+        sum.y += rv.y;
+        sum.z += rv.z;
+        sum.w += rv.w;
+    }
+    d4[i0 + idst * sd1_4 + it * sd2_4] = sum;
+}
+
 template <bool has_comb, bool gated, typename T>
 static __global__ void dsv4_hc_post(
         const T * x,
@@ -311,6 +422,32 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     const float scale = ggml_get_op_params_f32(dst, 0);
     const bool  gated = ggml_get_op_params_i32(dst, 1) != 0;
 
+    if constexpr (std::is_same_v<T, float>) {
+        const bool vec_ok = (n_embd % 4 == 0) &&
+            nbx0 == sizeof(float) && nbd0 == sizeof(float) &&
+            (nbx1 % 16 == 0) && (nbx2 % 16 == 0) && (nbd1 % 16 == 0) &&
+            ((uintptr_t) x->data % 16 == 0) && ((uintptr_t) dst->data % 16 == 0) &&
+            (!gated || (nbw0 == sizeof(float) && (nbw1 % 16 == 0) && (nbw2 % 16 == 0) && ((uintptr_t) weights->data % 16 == 0)));
+        if (vec_ok) {
+            const int64_t n_embd4 = n_embd / 4;
+            const int block_size = 256;
+            const int64_t nr = n_embd4 * n_tokens;
+            const dim3 block_dims(block_size, 1, 1);
+            const dim3 grid_dims((nr + block_size - 1) / block_size, 1, 1);
+            const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
+            auto k4 = gated ? dsv4_hc_pre_f32x4<true> : dsv4_hc_pre_f32x4<false>;
+            ggml_cuda_kernel_launch(k4, launch_params,
+                    (const float *) x->data, (const float *) weights->data, (float *) dst->data,
+                    n_embd4, hc, n_tokens,
+                    (int64_t) (nbx1 / 16), (int64_t) (nbx2 / 16),
+                    (int64_t) (nbw0 / sizeof(float)),
+                    (int64_t) (gated ? nbw1 / 16 : nbw1 / sizeof(float)),
+                    (int64_t) (gated ? nbw2 / 16 : 0),
+                    (int64_t) (nbd1 / 16), scale);
+            return;
+        }
+    }
+
     const int block_size = 256;
     const int64_t nr = n_embd * n_tokens;
     const dim3 block_dims(block_size, 1, 1);
@@ -373,6 +510,35 @@ static void dsv4_hc_post_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const int64_t n_embd   = x->ne[0];
     const int64_t n_tokens = x->ne[1];
     const int64_t hc       = residual->ne[1];
+
+    if constexpr (std::is_same_v<T, float>) {
+        const bool vec_ok = (n_embd % 4 == 0) &&
+            nbx0 == sizeof(float) && nbr0 == sizeof(float) && nbd0 == sizeof(float) &&
+            (nbx1 % 16 == 0) && (nbr1 % 16 == 0) && (nbr2 % 16 == 0) &&
+            (nbd1 % 16 == 0) && (nbd2 % 16 == 0) &&
+            ((uintptr_t) x->data % 16 == 0) && ((uintptr_t) residual->data % 16 == 0) &&
+            ((uintptr_t) dst->data % 16 == 0);
+        if (vec_ok) {
+            const int64_t n_embd4 = n_embd / 4;
+            const int block_size = 256;
+            const int64_t nr = n_embd4 * hc * n_tokens;
+            const dim3 block_dims(block_size, 1, 1);
+            const dim3 grid_dims((nr + block_size - 1) / block_size, 1, 1);
+            const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
+            auto k4 = comb ? (gated ? dsv4_hc_post_f32x4<true,  true> : dsv4_hc_post_f32x4<true,  false>)
+                           : (gated ? dsv4_hc_post_f32x4<false, true> : dsv4_hc_post_f32x4<false, false>);
+            ggml_cuda_kernel_launch(k4, launch_params,
+                    (const float *) x->data, (const float *) residual->data,
+                    (const float *) post->data, comb ? (const float *) comb->data : nullptr, (float *) dst->data,
+                    n_embd4, hc, n_tokens,
+                    (int64_t) (nbx1 / 16), (int64_t) (nbr1 / 16), (int64_t) (nbr2 / 16),
+                    (int64_t) (nbp0 / sizeof(float)), (int64_t) (nbp1 / sizeof(float)),
+                    (int64_t) (nbc0 / sizeof(float)), (int64_t) (nbc1 / sizeof(float)), (int64_t) (nbc2 / sizeof(float)),
+                    (int64_t) (nbd1 / 16), (int64_t) (nbd2 / 16),
+                    gate_in, gate_out);
+            return;
+        }
+    }
 
     const int block_size = 256;
     const int64_t nr = n_embd * hc * n_tokens;
