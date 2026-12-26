@@ -1,10 +1,11 @@
 # llama.cpp (t24-llama — AMD MI50 / `gfx906` Fork)
 
-> **t24 lab `gfx906` fork:** This branch (`main`) adds HBM2-dealiased weight repacking, `W3P2` 3-bit planar kernels, decoupled wave64 GQA FlashAttention, MoE/GDN decode fusions, and `NC=2..8` speculative verify kernels for AMD Radeon Instinct MI50 / MI60 / Radeon VII (`gfx906`).
+> **Part of the t24 lab MI50 (`gfx906`) Kit:**
+> 1. **Engine (this repo):** `t24-llama` (`main`, MIT) — `ggml-org/llama.cpp` fork with HBM2-dealiased repacking, `W3P2` 3-bit planar kernels, decoupled wave64 FlashAttention, MoE/GDN fusions, and `NC=2..8` verify kernels for MI50 / MI60 / Radeon VII (`gfx906`).
+> 2. **Start here (setup + scripts):** [tannerbruhn/mi50-llm-recipes](https://github.com/tannerbruhn/mi50-llm-recipes) (MIT) — TheRock ROCm install, engine build script, `200 W / -50 mV` power/cooling setup, and 1-command `serve.sh` / `bench.sh` recipes.
+> 3. **Models (Apache-2.0):** [Qwen4-35B-A3B GPTQ-Q4_0](https://huggingface.co/tanman24/Qwen4-35B-A3B-GPTQ-Q4_0-GGUF) (`100.9` / `130.9 t/s` MTP) and [Qwen3.8-27B W3P2-g64](https://huggingface.co/tanman24/Qwen3.8-27B-W3P2-GGUF) (`41.2` / `56.8 t/s` MTP). Both are standard GGUFs (work on stock `llama.cpp` too; fastest on `t24-llama`).
 >
-> - **MI50 documentation, benchmarks & build instructions:** [README-MI50.md](README-MI50.md)
-> - **Turnkey MI50 recipes, hardware/undervolt setup & serve scripts:** [tannerbruhn/mi50-llm-recipes](https://github.com/tannerbruhn/mi50-llm-recipes)
-> - **Updates:** [@t24_lab on X](https://x.com/t24_lab)
+> **MI50 architecture, benchmarks & build guide:** [README-MI50.md](README-MI50.md) · **Updates:** [@t24_lab on X](https://x.com/t24_lab)
 
 ---
 

@@ -115,8 +115,11 @@ Optional debugging / A/B switches (all enabled by default when beneficial):
 
 ---
 
-## Credits
+## License & Credits
 
-- Upstream **[ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp)**
-- **[AMD TheRock](https://github.com/ROCm/TheRock)** for modern `gfx906` ROCm SDK builds
-- Prior `gfx906` community work that informed early experiments and benchmarking: `kinchahoy/llama-of-vega.cpp`, `sixvolts/llamacpp-gfx906-furnace`, and `G0ldd1/ruby-gfx906`
+`t24-llama` is distributed under the **MIT License** (see [LICENSE](LICENSE)), matching upstream `llama.cpp` and the community `gfx906` forks below:
+
+- **Upstream engine:** [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT License)
+- **ROCm toolchain:** [AMD TheRock](https://github.com/ROCm/TheRock) for modern `gfx906` ROCm SDK builds
+- **Community `gfx906` projects:** initial `q8_repack` weight-repack port adapted from `kinchahoy/llama-of-vega.cpp` (MIT License); benchmarking and architecture comparisons against `sixvolts/llamacpp-gfx906-furnace` (MIT) and `G0ldd1/ruby-gfx906` (MIT)
+- **Model weights:** linked Hugging Face GGUFs are derivatives of `Qwen/Qwen4-35B-A3B` and `Qwen/Qwen3.8-27B` under the **Apache-2.0** license
