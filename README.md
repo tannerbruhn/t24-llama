@@ -1,3 +1,13 @@
+# llama.cpp (t24-llama — AMD MI50 / `gfx906` Fork)
+
+> **t24 lab `gfx906` fork:** This branch (`main`) adds HBM2-dealiased weight repacking, `W3P2` 3-bit planar kernels, decoupled wave64 GQA FlashAttention, MoE/GDN decode fusions, and `NC=2..8` speculative verify kernels for AMD Radeon Instinct MI50 / MI60 / Radeon VII (`gfx906`).
+>
+> - **MI50 documentation, benchmarks & build instructions:** [README-MI50.md](README-MI50.md)
+> - **Turnkey MI50 recipes, hardware/undervolt setup & serve scripts:** [tannerbruhn/mi50-llm-recipes](https://github.com/tannerbruhn/mi50-llm-recipes)
+> - **Updates:** [@t24_lab on X](https://x.com/t24_lab)
+
+---
+
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)

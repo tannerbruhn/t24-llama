@@ -717,7 +717,7 @@ static void repack_and_upload(ggml_backend_buffer_t buffer, ggml_tensor * tensor
     if (s_upl_stream[dev] == nullptr) {
         CUDA_CHECK(cudaStreamCreateWithFlags(&s_upl_stream[dev], cudaStreamNonBlocking));
     }
-    // LOW-RAM PATCH (headless box, 16 GB host): the original staged the WHOLE tensor
+    // LOW-RAM PATCH (16 GB host): the original staged the WHOLE tensor
     // in pinned RAM, double-buffered, which fails for large MoE expert tensors.
     // Upload in chunks of whole experts through a bounded pinned slot instead
     // (GGML_CUDA_REPACK_UPLOAD_MB per slot, default 256), keeping the async
