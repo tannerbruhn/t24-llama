@@ -3852,9 +3852,13 @@ static void ggml_cuda_graph_group_mul_mats(ggml_cgraph * cgraph) {
         int ins = i + 1;
         for (int j = i + 1; j < n && j <= i + 64 && ins - i <= 2; ++j) {
             ggml_tensor * t = nodes[j];
-            // Only group same weight type (never pull F32 shexp gate next to Q4_0 gate/up or F32 router!)
+            // Only group same weight type (plus mixed IQ4_NL/Q4_0 for W3P2+Q4_0 multi-mat fusion;
+            // never pull F32 shexp gate next to Q4_0 gate/up or F32 router!)
+            const bool mix_iq4_q4 =
+                (n0->src[0]->type == GGML_TYPE_IQ4_NL && t->src[0]->type == GGML_TYPE_Q4_0) ||
+                (n0->src[0]->type == GGML_TYPE_Q4_0   && t->src[0]->type == GGML_TYPE_IQ4_NL);
             if (t->op != GGML_OP_MUL_MAT || t->src[1] != n0->src[1] ||
-                    t->src[0]->type != n0->src[0]->type || t->src[0]->ne[0] != n0->src[0]->ne[0] ||
+                    (t->src[0]->type != n0->src[0]->type && !mix_iq4_q4) || t->src[0]->ne[0] != n0->src[0]->ne[0] ||
                     (t->src[0]->type == GGML_TYPE_F32 && t->src[0]->ne[1] != n0->src[0]->ne[1])) {
                 continue;
             }

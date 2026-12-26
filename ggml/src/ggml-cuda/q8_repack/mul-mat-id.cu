@@ -12,6 +12,10 @@
 #include "mmid-bounds.cuh"
 #include "mmv-q4-0.cuh"
 
+extern void ggml_cuda_w3p2_gemm_id(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const uint8_t * w0,
+        size_t expert_stride, const ggml_tensor * src1, const int32_t * ids_src1, const int32_t * ids_dst,
+        const int32_t * expert_bounds, int64_t n_assign, ggml_tensor * dst);
+
 static void repack_get_moe_ids_routing(
         ggml_backend_cuda_context & ctx, const ggml_tensor * ids,
         const int64_t ne02, const int64_t n_tokens, const int64_t n_expert_used,
@@ -122,6 +126,11 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
         repack_get_moe_ids_routing(ctx, ids, ne02, n_tokens, n_expert_used, src1->ne[1], si1, sis1,
             ids_src1_own, ids_dst_own, expert_bounds_own,
             ids_src1.p, ids_dst.p, expert_bounds.p, stream);
+        if (ggml_cuda_repack_is_w3p2(src0)) {
+            ggml_cuda_w3p2_gemm_id(ctx, src0, w, expert_stride, src1,
+                ids_src1.get(), ids_dst.get(), expert_bounds.get(), n_assign, dst);
+            return;
+        }
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);

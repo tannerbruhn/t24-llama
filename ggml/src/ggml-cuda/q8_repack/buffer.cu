@@ -8,12 +8,14 @@
 #include "ggml-backend-impl.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <iterator>
 #include <cstring>
 #include <map>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 struct ggml_backend_cuda_repack_buffer_type_context {
@@ -228,7 +230,7 @@ static void w3p2_build_codebook(ggml_type type, uint16_t used_mask, uint8_t nib_
 static bool w3p2_tensor_eligible(const ggml_tensor * t) {
     return w3p2_enabled() &&
            (t->type == GGML_TYPE_IQ4_NL || t->type == GGML_TYPE_Q4_0) &&
-           t->view_src == nullptr && t->ne[2] == 1 && t->ne[3] == 1 &&
+           t->view_src == nullptr && t->ne[2] >= 1 && t->ne[3] == 1 &&
            t->ne[0] >= 128 && (t->ne[0] % 128) == 0 && t->ne[1] > 0;
 }
 
@@ -290,35 +292,93 @@ static uint64_t w3p2_pack_nib_map(const uint8_t nib_to_idx[16]) {
     return m;
 }
 
+static const uint16_t s_w3p2_byte_mask_lut[256] = {
+#define BM1(v) (uint16_t) ((1u << ((v) & 0xFu)) | (1u << ((v) >> 4)))
+#define BM8(b) BM1(b+0), BM1(b+1), BM1(b+2), BM1(b+3), BM1(b+4), BM1(b+5), BM1(b+6), BM1(b+7)
+#define BM64(b) BM8(b+0), BM8(b+8), BM8(b+16), BM8(b+24), BM8(b+32), BM8(b+40), BM8(b+48), BM8(b+56)
+    BM64(0), BM64(64), BM64(128), BM64(192)
+#undef BM64
+#undef BM8
+#undef BM1
+};
+
 static bool w3p2_scan_and_register_full(int device, const ggml_tensor * t, const uint8_t * src,
         rp_w3p2_info & out_info, uint64_t & out_nib_map) {
     if (!w3p2_tensor_eligible(t)) {
         return false;
     }
-    const int64_t ne0   = t->ne[0];
-    const int64_t ne1   = t->ne[1];
-    const int64_t n_sub = ne0 / 32;
-    uint16_t used_mask  = 0;
-    bool     row_same   = true;
-    bool     g64_same   = true;
-    for (int64_t r = 0; r < ne1; ++r) {
-        const uint8_t * rb = src + (size_t) r * (size_t) n_sub * 18;
-        const uint16_t  d0 = (uint16_t) (rb[0] | ((uint16_t) rb[1] << 8));
-        uint16_t        dg = d0;
-        for (int64_t sb = 0; sb < n_sub; ++sb) {
-            const uint8_t * blk = rb + (size_t) sb * 18;
-            const uint16_t  d   = (uint16_t) (blk[0] | ((uint16_t) blk[1] << 8));
-            if (d != d0) { row_same = false; }
-            if ((sb & 1) == 0) { dg = d; }
-            else if (d != dg)  { g64_same = false; }
-            for (int k = 2; k < 18; ++k) {
-                const uint8_t v = blk[k];
-                used_mask |= (uint16_t) ((1u << (v & 0xFu)) | (1u << (v >> 4)));
+    const int64_t ne0    = t->ne[0];
+    const int64_t ne1    = t->ne[1];
+    const int64_t ne2    = t->ne[2];
+    const int64_t n_sub  = ne0 / 32;
+    const int64_t n_rows = ne1 * ne2;
+    const int n_threads = (n_rows * n_sub >= 32768)
+        ? std::min<int>(8, std::max<int>(1, (int) std::thread::hardware_concurrency()))
+        : 1;
+    std::atomic<bool>     abort_flag(false);
+    std::vector<uint16_t> t_mask(n_threads, 0);
+    std::vector<uint8_t>  t_row_same(n_threads, 1);
+    std::vector<uint8_t>  t_g64_same(n_threads, 1);
+
+    auto scan_range = [&](int tid, int64_t r_beg, int64_t r_end) {
+        uint16_t lm = 0;
+        bool l_row = true;
+        bool l_g64 = true;
+        for (int64_t r = r_beg; r < r_end; ++r) {
+            if ((r & 63) == 0 && abort_flag.load(std::memory_order_relaxed)) {
+                return;
             }
-            if (w3p2_popcount16(used_mask) > 8) {
-                return false;
+            const uint8_t * rb = src + (size_t) r * (size_t) n_sub * 18;
+            const uint16_t  d0 = (uint16_t) (rb[0] | ((uint16_t) rb[1] << 8));
+            uint16_t        dg = d0;
+            for (int64_t sb = 0; sb < n_sub; ++sb) {
+                const uint8_t * blk = rb + (size_t) sb * 18;
+                const uint16_t  d   = (uint16_t) (blk[0] | ((uint16_t) blk[1] << 8));
+                if (d != d0) { l_row = false; }
+                if ((sb & 1) == 0) { dg = d; }
+                else if (d != dg)  { l_g64 = false; }
+                uint16_t bm = 0;
+                for (int k = 2; k < 18; ++k) {
+                    bm |= s_w3p2_byte_mask_lut[blk[k]];
+                }
+                lm |= bm;
+            }
+            if (w3p2_popcount16(lm) > 8) {
+                abort_flag.store(true, std::memory_order_relaxed);
+                t_mask[tid] = lm;
+                return;
             }
         }
+        t_mask[tid]     = lm;
+        t_row_same[tid] = l_row ? 1 : 0;
+        t_g64_same[tid] = l_g64 ? 1 : 0;
+    };
+
+    if (n_threads <= 1) {
+        scan_range(0, 0, n_rows);
+    } else {
+        std::vector<std::thread> pool;
+        pool.reserve(n_threads - 1);
+        for (int ti = 1; ti < n_threads; ++ti) {
+            const int64_t r0 = n_rows * ti / n_threads;
+            const int64_t r1 = n_rows * (ti + 1) / n_threads;
+            pool.emplace_back(scan_range, ti, r0, r1);
+        }
+        scan_range(0, 0, n_rows / n_threads);
+        for (auto & th : pool) {
+            th.join();
+        }
+    }
+    if (abort_flag.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    uint16_t used_mask = 0;
+    bool     row_same  = true;
+    bool     g64_same  = true;
+    for (int ti = 0; ti < n_threads; ++ti) {
+        used_mask |= t_mask[ti];
+        row_same  &= (t_row_same[ti] != 0);
+        g64_same  &= (t_g64_same[ti] != 0);
     }
     if (used_mask == 0 || w3p2_popcount16(used_mask) > 8) {
         return false;
@@ -388,17 +448,20 @@ static __global__ void repack_w3p2_kernel(
         const uint8_t * __restrict__ src, uint8_t * __restrict__ dst,
         const int64_t ne1, const int64_t n_ch128, const uint32_t rs_u4,
         const size_t d_off, const uint8_t scale_mode, const uint64_t nib_map,
-        const int64_t total) {
-    uint4    * qp = reinterpret_cast<uint4 *>(dst);
-    uint16_t * dp = reinterpret_cast<uint16_t *>(dst + d_off);
+        const size_t src_stride, const size_t dst_stride, const int64_t total) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
          i < total; i += (int64_t) gridDim.x * blockDim.x) {
         const int64_t c   = i % n_ch128;
-        const int64_t row = i / n_ch128;
-        const uint8_t * b0 = src + ((size_t) row * (4 * n_ch128) + 4 * c + 0) * 18;
-        const uint8_t * b1 = src + ((size_t) row * (4 * n_ch128) + 4 * c + 1) * 18;
-        const uint8_t * b2 = src + ((size_t) row * (4 * n_ch128) + 4 * c + 2) * 18;
-        const uint8_t * b3 = src + ((size_t) row * (4 * n_ch128) + 4 * c + 3) * 18;
+        const int64_t row = (i / n_ch128) % ne1;
+        const int64_t e   = i / (n_ch128 * ne1);
+        const uint8_t * esrc = src + (size_t) e * src_stride;
+        uint8_t       * edst = dst + (size_t) e * dst_stride;
+        uint4    * qp = reinterpret_cast<uint4 *>(edst);
+        uint16_t * dp = reinterpret_cast<uint16_t *>(edst + d_off);
+        const uint8_t * b0 = esrc + ((size_t) row * (4 * n_ch128) + 4 * c + 0) * 18;
+        const uint8_t * b1 = esrc + ((size_t) row * (4 * n_ch128) + 4 * c + 1) * 18;
+        const uint8_t * b2 = esrc + ((size_t) row * (4 * n_ch128) + 4 * c + 2) * 18;
+        const uint8_t * b3 = esrc + ((size_t) row * (4 * n_ch128) + 4 * c + 3) * 18;
         uint4 q2a, q2b;
         uint2 q1a, q1b;
         w3p2_pack_chunk64(b0, b1, nib_map, q2a, q1a);
@@ -441,32 +504,117 @@ static bool w3p2_feed_async(int device, const ggml_tensor * t, const uint8_t * d
     if (offset != s.pos) {
         s.ok = false;
     }
-    const size_t n_sub = (size_t) t->ne[0] / 32;
-    const size_t end   = offset + size;
-    for (size_t p = offset; s.ok && p < end; ++p) {
-        const size_t  b = p / 18;
-        const size_t  o = p % 18;
-        const uint8_t v = data[p - offset];
-        if (o == 0) {
-            s.lo = v;
-        } else if (o == 1) {
-            const uint16_t d = (uint16_t) (s.lo | ((uint16_t) v << 8));
-            const size_t sb  = b % n_sub;
-            if (sb == 0) {
-                s.d_row = d;
-            } else if (d != s.d_row) {
-                s.row_same = false;
+    const size_t n_sub     = (size_t) t->ne[0] / 32;
+    const size_t row_bytes = n_sub * 18;
+    const size_t end       = offset + size;
+    auto feed_bytes = [&](size_t p0, size_t p1) {
+        for (size_t p = p0; s.ok && p < p1; ++p) {
+            const size_t  b = p / 18;
+            const size_t  o = p % 18;
+            const uint8_t v = data[p - offset];
+            if (o == 0) {
+                s.lo = v;
+            } else if (o == 1) {
+                const uint16_t d = (uint16_t) (s.lo | ((uint16_t) v << 8));
+                const size_t sb  = b % n_sub;
+                if (sb == 0) {
+                    s.d_row = d;
+                } else if (d != s.d_row) {
+                    s.row_same = false;
+                }
+                if ((sb & 1) == 0) {
+                    s.d_g64 = d;
+                } else if (d != s.d_g64) {
+                    s.g64_same = false;
+                }
+            } else {
+                s.used_mask |= s_w3p2_byte_mask_lut[v];
+                if (w3p2_popcount16(s.used_mask) > 8) {
+                    s.ok = false;
+                }
             }
-            if ((sb & 1) == 0) {
-                s.d_g64 = d;
-            } else if (d != s.d_g64) {
-                s.g64_same = false;
+        }
+    };
+    size_t p = offset;
+    if (s.ok && p < end) {
+        // Align to a whole-row boundary if we have whole rows inside [offset, end).
+        const size_t rem_row = p % row_bytes;
+        const size_t first_row_p = rem_row == 0 ? p : p + (row_bytes - rem_row);
+        if (first_row_p < end && end - first_row_p >= row_bytes) {
+            if (p < first_row_p) {
+                feed_bytes(p, first_row_p);
+                p = first_row_p;
             }
-        } else {
-            s.used_mask |= (uint16_t) ((1u << (v & 0xFu)) | (1u << (v >> 4)));
-            if (w3p2_popcount16(s.used_mask) > 8) {
-                s.ok = false;
+            const size_t n_full_rows = (end - p) / row_bytes;
+            if (s.ok && n_full_rows > 0) {
+                const uint8_t * base = data + (p - offset);
+                const int n_threads = (n_full_rows * n_sub >= 16384)
+                    ? std::min<int>(8, std::max<int>(1, (int) std::thread::hardware_concurrency()))
+                    : 1;
+                std::atomic<bool>     abort_flag(false);
+                std::vector<uint16_t> t_mask(n_threads, 0);
+                std::vector<uint8_t>  t_row_same(n_threads, 1);
+                std::vector<uint8_t>  t_g64_same(n_threads, 1);
+                auto scan_rows = [&](int tid, size_t r0, size_t r1) {
+                    uint16_t lm = 0;
+                    bool l_row = true, l_g64 = true;
+                    for (size_t r = r0; r < r1; ++r) {
+                        if ((r & 63) == 0 && abort_flag.load(std::memory_order_relaxed)) {
+                            return;
+                        }
+                        const uint8_t * rb = base + r * row_bytes;
+                        const uint16_t  d0 = (uint16_t) (rb[0] | ((uint16_t) rb[1] << 8));
+                        uint16_t        dg = d0;
+                        for (size_t sb = 0; sb < n_sub; ++sb) {
+                            const uint8_t * blk = rb + sb * 18;
+                            const uint16_t  d   = (uint16_t) (blk[0] | ((uint16_t) blk[1] << 8));
+                            if (d != d0) { l_row = false; }
+                            if ((sb & 1) == 0) { dg = d; }
+                            else if (d != dg)  { l_g64 = false; }
+                            uint16_t bm = 0;
+                            for (int k = 2; k < 18; ++k) {
+                                bm |= s_w3p2_byte_mask_lut[blk[k]];
+                            }
+                            lm |= bm;
+                        }
+                        if (w3p2_popcount16(lm) > 8) {
+                            abort_flag.store(true, std::memory_order_relaxed);
+                            t_mask[tid] = lm;
+                            return;
+                        }
+                    }
+                    t_mask[tid]     = lm;
+                    t_row_same[tid] = l_row ? 1 : 0;
+                    t_g64_same[tid] = l_g64 ? 1 : 0;
+                };
+                if (n_threads <= 1) {
+                    scan_rows(0, 0, n_full_rows);
+                } else {
+                    std::vector<std::thread> pool;
+                    pool.reserve(n_threads - 1);
+                    for (int ti = 1; ti < n_threads; ++ti) {
+                        pool.emplace_back(scan_rows, ti, n_full_rows * ti / n_threads, n_full_rows * (ti + 1) / n_threads);
+                    }
+                    scan_rows(0, 0, n_full_rows / n_threads);
+                    for (auto & th : pool) { th.join(); }
+                }
+                if (abort_flag.load(std::memory_order_relaxed)) {
+                    s.ok = false;
+                } else {
+                    for (int ti = 0; ti < n_threads; ++ti) {
+                        s.used_mask |= t_mask[ti];
+                        s.row_same  &= (t_row_same[ti] != 0);
+                        s.g64_same  &= (t_g64_same[ti] != 0);
+                    }
+                    if (w3p2_popcount16(s.used_mask) > 8) {
+                        s.ok = false;
+                    }
+                }
+                p += n_full_rows * row_bytes;
             }
+        }
+        if (s.ok && p < end) {
+            feed_bytes(p, end);
         }
     }
     s.pos = end;
@@ -629,13 +777,30 @@ static void repack_and_upload(ggml_backend_buffer_t buffer, ggml_tensor * tensor
         if (u.ev == nullptr) {
             CUDA_CHECK(cudaEventCreateWithFlags(&u.ev, cudaEventDisableTiming));
         }
-        for (int64_t e = 0; e < n; e++) {
-            if (is_w3p2) {
-                w3p2_repack_host(src + (e0 + e) * src_stride,
-                    u.p + e * dst_stride, ne0, ne1, w3_info, w3_map);
-            } else {
-                repack_host(tensor->type, src + (e0 + e) * src_stride,
-                    u.p + e * dst_stride, ne0, ne1);
+        if (is_w3p2 && n >= 8) {
+            const int nth = std::min<int>(8, std::max<int>(1, (int) std::thread::hardware_concurrency()));
+            std::vector<std::thread> pool;
+            pool.reserve(nth - 1);
+            auto work = [&](int64_t a, int64_t b) {
+                for (int64_t e = a; e < b; ++e) {
+                    w3p2_repack_host(src + (e0 + e) * src_stride,
+                        u.p + e * dst_stride, ne0, ne1, w3_info, w3_map);
+                }
+            };
+            for (int ti = 1; ti < nth; ++ti) {
+                pool.emplace_back(work, n * ti / nth, n * (ti + 1) / nth);
+            }
+            work(0, n / nth);
+            for (auto & th : pool) { th.join(); }
+        } else {
+            for (int64_t e = 0; e < n; e++) {
+                if (is_w3p2) {
+                    w3p2_repack_host(src + (e0 + e) * src_stride,
+                        u.p + e * dst_stride, ne0, ne1, w3_info, w3_map);
+                } else {
+                    repack_host(tensor->type, src + (e0 + e) * src_stride,
+                        u.p + e * dst_stride, ne0, ne1);
+                }
             }
         }
         CUDA_CHECK(cudaMemcpyAsync(dst_base + e0 * dst_stride, u.p, bytes,
@@ -1047,13 +1212,16 @@ void ggml_cuda_repack_set_tensor_async(int device, cudaStream_t stream,
         if (is_w3p2) {
             const int64_t ne0     = tensor->ne[0];
             const int64_t ne1     = tensor->ne[1];
+            const int64_t ne2     = tensor->ne[2];
             const int64_t n_ch128 = ne0 / 128;
-            const int64_t n_out   = ne1 * n_ch128;
+            const size_t  src_str = total / ne2;
+            const size_t  dst_str = repack_gcn_nbytes(tensor->type, ne0, ne1);
+            const int64_t n_out   = ne2 * ne1 * n_ch128;
             const int     block   = 256;
             const int     grid    = (int) std::min<int64_t>((n_out + block - 1) / block, 65535);
             repack_w3p2_kernel<<<grid, block, 0, stream>>>(
                 st.scratch, (uint8_t *) tensor->data, ne1, n_ch128,
-                w3_info.rs_u4, w3_info.d_off, w3_info.scale_mode, w3_map, n_out);
+                w3_info.rs_u4, w3_info.d_off, w3_info.scale_mode, w3_map, src_str, dst_str, n_out);
             CUDA_CHECK(cudaGetLastError());
             st.cur      = nullptr;
             st.received = 0;

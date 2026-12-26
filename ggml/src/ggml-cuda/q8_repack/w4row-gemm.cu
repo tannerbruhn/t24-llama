@@ -713,3 +713,257 @@ bool ggml_cuda_w3p2_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
         return w3p2_launch<1, 16, 2>(ctx, w, info, src1, x, s11, y, ne00, ne01, ne11, dst_s1);
     }
 }
+
+// ---- W3P2 MoE prefill GEMM (handles n_tokens > 8 routed by expert_bounds) ----
+struct w3p2_id_tile {
+    int32_t expert;
+    int32_t t0;
+    int32_t t1;
+};
+
+static __global__ void w3p2_id_build_tiles(
+        const int32_t * __restrict__ expert_bounds,
+        int32_t       * __restrict__ n_tiles_out,
+        w3p2_id_tile  * __restrict__ tiles,
+        const int                    ne02,
+        const int                    tj) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) {
+        return;
+    }
+    int cur = 0;
+    for (int e = 0; e < ne02; ++e) {
+        const int b0 = expert_bounds[e];
+        const int b1 = expert_bounds[e + 1];
+        for (int t = b0; t < b1; t += tj) {
+            tiles[cur++] = { e, t, t + tj < b1 ? t + tj : b1 };
+        }
+    }
+    *n_tiles_out = cur;
+}
+
+// Quantize n_cols independent F32 activation rows [ne00] into contiguous per-column A8 dwords [n_cols, ne00/4] + scales [n_cols].
+static __global__ void __launch_bounds__(256) w3p2_id_quant_cols(
+        const float * __restrict__ x, const int64_t s11, const int K, const int n_cols,
+        uint32_t * __restrict__ A, float * __restrict__ as) {
+    const int col = blockIdx.x;
+    if (col >= n_cols) { return; }
+    const int tid = threadIdx.x;
+    const float * row = x + (size_t) col * s11;
+    float mx = 0.0f;
+    for (int k = tid; k < K; k += 256) {
+        mx = fmaxf(mx, fabsf(row[k]));
+    }
+    mx = warp_reduce_max(mx);
+    __shared__ float sm[4];
+    if ((tid & 63) == 0) { sm[tid >> 6] = mx; }
+    __syncthreads();
+    if (tid < 4) { mx = sm[tid]; }
+    if (tid == 0) {
+        float m = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
+        const float s = m > 0.0f ? m / 127.0f : 1.0f;
+        sm[0] = s;
+        as[col] = s;
+    }
+    __syncthreads();
+    const float inv = 1.0f / sm[0];
+    uint32_t * dst = A + (size_t) col * (K / 4);
+    for (int kw = tid; kw < K / 4; kw += 256) {
+        const float4 v = *reinterpret_cast<const float4 *>(row + 4 * kw);
+        const uint32_t b0 = (uint8_t) (int8_t) max(-127, min(127, __float2int_rn(v.x * inv)));
+        const uint32_t b1 = (uint8_t) (int8_t) max(-127, min(127, __float2int_rn(v.y * inv)));
+        const uint32_t b2 = (uint8_t) (int8_t) max(-127, min(127, __float2int_rn(v.z * inv)));
+        const uint32_t b3 = (uint8_t) (int8_t) max(-127, min(127, __float2int_rn(v.w * inv)));
+        dst[kw] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+}
+
+template <int TJ, int SM>
+static __global__ void __launch_bounds__(64) w3p2_gemm_id_k(
+        const uint8_t      * __restrict__ w0,
+        const size_t                      expert_stride,
+        const rp_w3p2_info                info,
+        const uint32_t     * __restrict__ A,
+        const float        * __restrict__ as,
+        const int32_t      * __restrict__ ids_src1,
+        const int32_t      * __restrict__ ids_dst,
+        const int32_t      * __restrict__ n_tiles_ptr,
+        const w3p2_id_tile * __restrict__ tiles,
+        float              * __restrict__ y,
+        const uint32_t                    ne0,
+        const uint32_t                    ne1,
+        const uint32_t                    dst_s1) {
+#if defined(GGML_USE_HIP) && defined(__gfx906__)
+    const int tile_idx = (int) blockIdx.y;
+    if (tile_idx >= *n_tiles_ptr) {
+        return;
+    }
+    const w3p2_id_tile tm = tiles[tile_idx];
+    const int e  = __builtin_amdgcn_readfirstlane(tm.expert);
+    const int t0 = __builtin_amdgcn_readfirstlane(tm.t0);
+    const int tc = __builtin_amdgcn_readfirstlane(tm.t1 - tm.t0);
+
+    const uint32_t lane    = threadIdx.x;
+    const uint32_t row     = blockIdx.x * 64u + lane;
+    const uint32_t wrow    = row < ne1 ? row : ne1 - 1u;
+    const uint32_t n_ch128 = ne0 >> 7;
+    const uint32_t k4_s    = ne0 >> 2;
+
+    const uint8_t  * w    = w0 + (size_t) e * expert_stride;
+    const uint4    * qp   = reinterpret_cast<const uint4 *>(w) + (size_t) wrow * info.rs_u4;
+    const uint16_t * dp16 = reinterpret_cast<const uint16_t *>(w + info.d_off);
+    const uint32_t * dp32 = reinterpret_cast<const uint32_t *>(w + info.d_off);
+    const uint2    * dp64 = reinterpret_cast<const uint2 *>(w + info.d_off);
+
+    int32_t cols[TJ];
+    float   asc[TJ];
+#pragma unroll
+    for (int j = 0; j < TJ; ++j) {
+        const int c = j < tc ? __builtin_amdgcn_readfirstlane(ids_src1[t0 + j]) : 0;
+        cols[j] = c;
+        asc[j]  = j < tc ? as[c] : 0.0f;
+    }
+
+    int   iacc[SM == 0 ? TJ : 1];
+    float facc[SM != 0 ? TJ : 1];
+    if constexpr (SM == 0) {
+#pragma unroll
+        for (int j = 0; j < TJ; ++j) { iacc[j] = 0; }
+    } else {
+#pragma unroll
+        for (int j = 0; j < TJ; ++j) { facc[j] = 0.0f; }
+    }
+
+    auto dot_quarter = [&](const uint32_t c, const int qid, const uint32_t qa, const uint32_t qb,
+            const uint32_t qh, const float dw) {
+        uint4 lo, hi;
+        rp_w3p2_expand32(qa, qb, qh, info.lut_hi, info.lut_lo, lo, hi);
+        const uint32_t kw_base = c * 32u + (uint32_t) qid * 8u;
+        if constexpr (SM == 0) {
+#pragma unroll
+            for (int j = 0; j < TJ; ++j) {
+                if (j < tc) {
+                    const uint32_t * aq = A + (size_t) cols[j] * k4_s + kw_base;
+                    int s = iacc[j];
+                    s = __builtin_amdgcn_sdot4((int) lo.x, (int) aq[0], s, false);
+                    s = __builtin_amdgcn_sdot4((int) lo.y, (int) aq[1], s, false);
+                    s = __builtin_amdgcn_sdot4((int) lo.z, (int) aq[2], s, false);
+                    s = __builtin_amdgcn_sdot4((int) lo.w, (int) aq[3], s, false);
+                    s = __builtin_amdgcn_sdot4((int) hi.x, (int) aq[4], s, false);
+                    s = __builtin_amdgcn_sdot4((int) hi.y, (int) aq[5], s, false);
+                    s = __builtin_amdgcn_sdot4((int) hi.z, (int) aq[6], s, false);
+                    s = __builtin_amdgcn_sdot4((int) hi.w, (int) aq[7], s, false);
+                    iacc[j] = s;
+                }
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < TJ; ++j) {
+                if (j < tc) {
+                    const uint32_t * aq = A + (size_t) cols[j] * k4_s + kw_base;
+                    int s = 0;
+                    s = __builtin_amdgcn_sdot4((int) lo.x, (int) aq[0], s, false);
+                    s = __builtin_amdgcn_sdot4((int) lo.y, (int) aq[1], s, false);
+                    s = __builtin_amdgcn_sdot4((int) lo.z, (int) aq[2], s, false);
+                    s = __builtin_amdgcn_sdot4((int) lo.w, (int) aq[3], s, false);
+                    s = __builtin_amdgcn_sdot4((int) hi.x, (int) aq[4], s, false);
+                    s = __builtin_amdgcn_sdot4((int) hi.y, (int) aq[5], s, false);
+                    s = __builtin_amdgcn_sdot4((int) hi.z, (int) aq[6], s, false);
+                    s = __builtin_amdgcn_sdot4((int) hi.w, (int) aq[7], s, false);
+                    facc[j] += dw * (float) s;
+                }
+            }
+        }
+    };
+
+    for (uint32_t c = 0; c < n_ch128; ++c) {
+        const uint4 u0 = qp[c];
+        const uint4 u1 = qp[c + n_ch128];
+        const uint4 u2 = qp[c + 2u * n_ch128];
+        uint32_t dh2 = 0;
+        uint2    dh4 = { 0, 0 };
+        if constexpr (SM == 1) { dh2 = dp32[(size_t) wrow * n_ch128 + c]; }
+        else if constexpr (SM == 2) { dh4 = dp64[(size_t) wrow * n_ch128 + c]; }
+
+        const float dw0 = SM == 1 ? __low2float(*reinterpret_cast<const half2 *>(&dh2))
+                        : SM == 2 ? __low2float(*reinterpret_cast<const half2 *>(&dh4.x)) : 1.0f;
+        const float dw1 = SM == 1 ? __low2float(*reinterpret_cast<const half2 *>(&dh2))
+                        : SM == 2 ? __high2float(*reinterpret_cast<const half2 *>(&dh4.x)) : 1.0f;
+        const float dw2 = SM == 1 ? __high2float(*reinterpret_cast<const half2 *>(&dh2))
+                        : SM == 2 ? __low2float(*reinterpret_cast<const half2 *>(&dh4.y)) : 1.0f;
+        const float dw3 = SM == 1 ? __high2float(*reinterpret_cast<const half2 *>(&dh2))
+                        : SM == 2 ? __high2float(*reinterpret_cast<const half2 *>(&dh4.y)) : 1.0f;
+
+        dot_quarter(c, 0, u0.x, u0.y, u2.x, dw0);
+        dot_quarter(c, 1, u0.z, u0.w, u2.y, dw1);
+        dot_quarter(c, 2, u1.x, u1.y, u2.z, dw2);
+        dot_quarter(c, 3, u1.z, u1.w, u2.w, dw3);
+    }
+
+    if (row < ne1) {
+        const float d = SM == 0 ? __half2float(*reinterpret_cast<const __half *>(&dp16[row])) : 1.0f;
+#pragma unroll
+        for (int j = 0; j < TJ; ++j) {
+            if (j < tc) {
+                const int32_t ds = __builtin_amdgcn_readfirstlane(ids_dst[t0 + j]);
+                const float val = SM == 0 ? ((float) iacc[j] * (d * asc[j])) : (facc[j] * asc[j]);
+                y[(size_t) ds * dst_s1 + row] = val;
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(w0, expert_stride, info, A, as, ids_src1, ids_dst, n_tiles_ptr, tiles, y, ne0, ne1, dst_s1);
+    NO_DEVICE_CODE;
+#endif
+}
+
+void ggml_cuda_w3p2_gemm_id(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const uint8_t * w0,
+        const size_t expert_stride, const ggml_tensor * src1, const int32_t * ids_src1, const int32_t * ids_dst,
+        const int32_t * expert_bounds, const int64_t n_assign, ggml_tensor * dst) {
+    rp_w3p2_info info = {};
+    const bool ok = ggml_cuda_repack_get_w3p2(src0, info);
+    GGML_ASSERT(ok);
+    const int64_t  ne00   = src0->ne[0];
+    const int64_t  ne01   = src0->ne[1];
+    const int64_t  ne02   = src0->ne[2];
+    const int64_t  n_cols = src1->ne[1] * src1->ne[2];
+    const int64_t  s11    = src1->nb[1] / sizeof(float);
+    const uint32_t dst_s1 = (uint32_t) (dst->nb[1] / sizeof(float));
+    cudaStream_t   stream = ctx.stream();
+
+    const size_t bytes_A  = (size_t) n_cols * (size_t) (ne00 / 4) * sizeof(uint32_t);
+    const size_t bytes_as = (size_t) n_cols * sizeof(float);
+    const size_t bytes    = bytes_A + bytes_as;
+
+    ggml_cuda_pool_alloc<char> own;
+    bool hit = false;
+    const int variant = 104 * 64 + 1;
+    char * buf = ggml_cuda_q8_1_cache_acquire(ctx, src1, variant, ne00, s11, n_cols, 10000, bytes, hit);
+    if (buf == nullptr) {
+        buf = own.alloc(ctx.pool(), bytes);
+    }
+    uint32_t * A  = reinterpret_cast<uint32_t *>(buf);
+    float    * as = reinterpret_cast<float *>(buf + bytes_A);
+    if (!hit) {
+        w3p2_id_quant_cols<<<(unsigned) n_cols, 256, 0, stream>>>(
+            (const float *) src1->data, s11, (int) ne00, (int) n_cols, A, as);
+    }
+
+    constexpr int TJ = 16;
+    const int64_t max_tiles = n_assign / TJ + ne02;
+    ggml_cuda_pool_alloc<int32_t>      n_tiles_d(ctx.pool(), 1);
+    ggml_cuda_pool_alloc<w3p2_id_tile> tiles_d  (ctx.pool(), max_tiles);
+    w3p2_id_build_tiles<<<1, 1, 0, stream>>>(expert_bounds, n_tiles_d.get(), tiles_d.get(), (int) ne02, TJ);
+
+    const dim3 grid((unsigned) ((ne01 + 63) / 64), (unsigned) max_tiles, 1);
+    if (info.scale_mode == 0) {
+        w3p2_gemm_id_k<TJ, 0><<<grid, 64, 0, stream>>>(w0, expert_stride, info, A, as,
+            ids_src1, ids_dst, n_tiles_d.get(), tiles_d.get(), (float *) dst->data, (uint32_t) ne00, (uint32_t) ne01, dst_s1);
+    } else if (info.scale_mode == 1) {
+        w3p2_gemm_id_k<TJ, 1><<<grid, 64, 0, stream>>>(w0, expert_stride, info, A, as,
+            ids_src1, ids_dst, n_tiles_d.get(), tiles_d.get(), (float *) dst->data, (uint32_t) ne00, (uint32_t) ne01, dst_s1);
+    } else {
+        w3p2_gemm_id_k<TJ, 2><<<grid, 64, 0, stream>>>(w0, expert_stride, info, A, as,
+            ids_src1, ids_dst, n_tiles_d.get(), tiles_d.get(), (float *) dst->data, (uint32_t) ne00, (uint32_t) ne01, dst_s1);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
